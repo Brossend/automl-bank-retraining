@@ -27,6 +27,8 @@ class CurrentWindow:
     features: pd.DataFrame
     fingerprint: str
     diagnostics: dict[str, Any] | None = None
+    identifiers: pd.DataFrame | None = None
+    files: dict[str, str] | None = None
 
 
 def contact_counts(frame: pd.DataFrame) -> dict[str, int]:
@@ -242,4 +244,8 @@ def load_current(
     classes = validate_counts(raw.get("classes"), name)
     if classes["rows"] != len(features):
         raise IntegrityError("Scenario label diagnostics do not match the Current size")
-    return CurrentWindow(features, str(identity), classes)
+    identifiers = records.loc[:, list(ID_COLUMNS)]
+    files = {
+        name: str(raw["files"][name]) for name in ("current_features.csv", "current_labels.csv")
+    }
+    return CurrentWindow(features, str(identity), classes, identifiers, files)

@@ -12,6 +12,27 @@ MLflow хранит эксперименты и версии, а Flask обсл�
 [Подготовка данных и протокол эксперимента](docs/stage-2-data.md).
 [Базовая модель A, MLflow и оценка мощности](docs/stage-3-baseline.md).
 [Мониторинг Data Drift и контракт решения](docs/stage-4-drift.md).
+[Автоматическое переобучение и оценка кандидата B](docs/stage-5-automl.md).
+
+## Автоматическое переобучение кандидата B
+
+В Linux/WSL из корня проекта, после запуска локального MLflow:
+
+```bash
+export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 MPLBACKEND=Agg
+.venv-ml/bin/python -m src.monitor_drift --local-only --check-id my-check-001 check contact_drift
+.venv-ml/bin/python -m src.train_candidate --project-root . \
+  --scenario contact_drift --expected-check-id my-check-001 --retraining-id my-retraining-001
+```
+
+При валидном `no_drift` команда переобучения возвращает `skipped`.
+Для завершившегося цикла повторите команду с теми же ID: после проверок
+контрольных сумм она вернёт `completed` и `reused=true`. Параметры
+`--configuration config/automl.json` и `--tracking-uri http://127.0.0.1:5000`
+имеют указанные значения по умолчанию. Актуальный результат доступен по пути
+`reports/retraining/<retraining_id>/execution_result.json`. Его поле
+`reports` указывает каталог конкретной попытки, а `serving.model_uri` —
+проверенный MLflow-артефакт для будущей регистрации.
 
 ## Мониторинг Data Drift
 
