@@ -1,0 +1,18 @@
+{
+  "schema_version": "1.0.0",
+  "dataset_fingerprint": "e9a65db7fbf2a6abc672cd8a870c8e8f4940ff0fa1c33a63df8f6b9810f490f2",
+  "psi_threshold": 0.2,
+  "numeric_bins": 10,
+  "epsilon": 0.000001,
+  "smoothing": "replace_zero_share_then_normalize",
+  "minimum_window_size": 1000,
+  "monitored_features": [
+    "age", "job", "marital", "education", "default", "balance", "housing", "loan",
+    "contact", "day", "month", "campaign", "pdays", "previous", "poutcome"
+  ],
+  "scenario_size": 3000,
+  "seed": 42,
+  "drift_unknown_share": 0.6,
+  "minimum_class_count": 100,
+  "diagnostic_seeds": [43, 44, 45, 46, 47, 48, 49, 50, 51, 52]
+}

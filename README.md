@@ -11,6 +11,33 @@ MLflow хранит эксперименты и версии, а Flask обсл�
 [Технический аудит и план эксперимента](docs/stage-1-audit.md).
 [Подготовка данных и протокол эксперимента](docs/stage-2-data.md).
 [Базовая модель A, MLflow и оценка мощности](docs/stage-3-baseline.md).
+[Мониторинг Data Drift и контракт решения](docs/stage-4-drift.md).
+
+## Мониторинг Data Drift
+
+В ML-окружении Python 3.11.18 из корня репозитория:
+
+```bash
+export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 MPLBACKEND=Agg
+bash scripts/mlflow.sh start
+.venv-ml/bin/python -m src.monitor_drift run
+```
+
+Команды по отдельности и локальный запуск без Tracking Server:
+
+```bash
+.venv-ml/bin/python -m src.monitor_drift profile
+.venv-ml/bin/python -m src.monitor_drift scenarios
+.venv-ml/bin/python -m src.monitor_drift --local-only --check-id example-001 check no_drift
+.venv-ml/bin/python -m src.monitor_drift --local-only run
+```
+
+Для текущего окна без меток используйте `check <имя> --current <путь>`.
+CSV должен содержать ровно 15 модельных полей в порядке `schema.json`.
+Профиль и окна сохраняются в `data/drift/`, PSI и решения — в `reports/drift/`,
+графики — в `reports/figures/drift/`. Будущий DAG должен читать
+`reports/drift/<сценарий>/decision.json` со своим уникальным `check_id` и
+статусом `ok_no_drift` или `ok_drift` после нулевого кода выхода.
 
 ## Базовая модель A
 
