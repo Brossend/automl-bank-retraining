@@ -7,11 +7,11 @@ select = ["E", "F", "I", "UP", "B"]
 
 [tool.mypy]
 python_version = "3.11"
-files = ["tools", "tests"]
+files = ["src", "tools", "tests"]
 strict = true
 
 [[tool.mypy.overrides]]
-module = ["mlflow.*", "pandas.*", "pycaret.*", "sklearn.*"]
+module = ["matplotlib.*", "mlflow.*", "pandas.*", "pycaret.*", "sklearn.*"]
 ignore_missing_imports = true
 follow_imports = "skip"
 

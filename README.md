@@ -9,8 +9,9 @@ MLflow хранит эксперименты и версии, а Flask обсл�
 Целевая переменная `y` кодируется как `no = 0`, `yes = 1`.
 
 [Технический аудит и план эксперимента](docs/stage-1-audit.md).
+[Подготовка данных и протокол эксперимента](docs/stage-2-data.md).
 
-## Проверки этапа 1
+## Установка ML-окружения и проверки
 
 В Linux или WSL из корня репозитория, с установленным [uv](https://docs.astral.sh/uv/):
 
@@ -21,14 +22,15 @@ uv pip sync --python .venv-ml/bin/python --require-hashes config/requirements-ml
 uv pip check --python .venv-ml/bin/python
 
 export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 MPLBACKEND=Agg
-.venv-ml/bin/python -m ruff check tools tests
-.venv-ml/bin/python -m ruff format --check tools tests
+.venv-ml/bin/python -m ruff check src tools tests
+.venv-ml/bin/python -m ruff format --check src tools tests
 .venv-ml/bin/python -m mypy
 .venv-ml/bin/python -m pytest
 .venv-ml/bin/python -m pre_commit run --all-files
 ```
 
-Интеграционный тест поднимает временный Tracking Server на свободном loopback-порту,
+Тесты подготовки данных используют локальный CSV и вложенный ZIP. Интеграционный тест
+этапа 1 поднимает временный Tracking Server на свободном loopback-порту,
 обучает классификаторы на встроенной локальной фикстуре scikit-learn и проверяет Registry.
 SQLite, артефакты и журнал сервера создаются во временном каталоге pytest.
 В Windows для создания ML-окружения используется тот же lock-файл и путь
@@ -46,15 +48,59 @@ export AIRFLOW_HOME="$PWD/.stage1/airflow" AIRFLOW__CORE__LOAD_EXAMPLES=false
 .venv-airflow/bin/airflow db check
 ```
 
+## Подготовка Bank Marketing
+
+```bash
+.venv-ml/bin/python -m src.prepare_data
+.venv-ml/bin/python -m src.prepare_data --offline
+```
+
+В Windows используйте `.venv-ml/Scripts/python.exe`. Для воспроизведения на машине
+с ограниченной RAM установите по одному потоку для OpenBLAS, OMP и MKL, как в блоке
+проверок выше. Команда сохраняет валидный кеш в `data/raw/bank-marketing/`.
+Повторный запуск с `--offline` использует только этот кеш. При несовпадении SHA-256
+команда завершается с ошибкой. Параметры `--root` и `--cache-dir` позволяют писать
+вывод в отдельный каталог и указать расположение уже проверенного кеша.
+
+| Окно | Назначение |
+| --- | --- |
+| Historical Train | Обучение модели A |
+| Reference | Эталон распределений для PSI |
+| New Data Pool | Формирование контрольных и дрейфующих окон, обучение B |
+| Validation | Сравнение A и B перед допуском кандидата |
+| A/B Test | Итоговое независимое сравнение с заранее закреплёнными версиями и порогами |
+
+В `src/` находятся контракт, загрузка, разбиение, графики и CLI подготовки.
+`tools/audit_uci.py` использует то же разбиение для повторения аудита этапа 1.
+Тесты находятся в `tests/`, требования к окружениям — в `config/`.
+
+Четыре окна разработки, `schema.json`, `split_manifest.json` и
+`window_assignments.csv` находятся в `data/processed/bank-marketing/`.
+Признаки и метки A/B лежат в отдельных файлах в `data/holdout/bank-marketing/`.
+Отчёт создаётся в `reports/data_preparation_report.json`, пять графиков — в
+`reports/figures/data/`.
+
+Прогноз относится к моменту перед запланированным звонком. В модель передаются
+только 15 признаков из `schema.json`; `duration`, `y` и оба ID исключены из входа.
+Масштабирование, кодирование и балансировка выполняются внутри будущих train/CV.
+Обучающему контуру предоставляйте только нужные файлы разработки. Сырые файлы
+и раздельные файлы A/B содержат данные для контрольной оценки.
+У источника отсутствует ID клиента, а окна имитируют смену данных и не являются
+хронологическим разделением.
+
+Подготовлено 45 211 записей. Все окна совпали с ожидаемыми численностями,
+пересечений по строкам и комбинациям признаков нет. В WSL прошли 30 тестов с учётом
+проверки PyCaret и MLflow предыдущего этапа.
+
 Для воспроизведения аудита данных:
 
 ```bash
 mkdir -p .stage1
 curl -fL 'https://archive.ics.uci.edu/static/public/222/bank%2Bmarketing.zip' \
   -o .stage1/bank-marketing.zip
-.venv-ml/bin/python tools/audit_uci.py .stage1/bank-marketing.zip
+.venv-ml/bin/python -m tools.audit_uci .stage1/bank-marketing.zip
 ```
 
-Скрипт читает два CSV из архива и выводит JSON со статистикой, контрольными суммами и
-численностью пробных окон. Готовые датасеты, модели, базы и отчёты относятся к локальным
-артефактам. Пример будущих локальных параметров находится в `.env.example`.
+Скрипт читает два CSV из архива для сравнения источников и выводит JSON со статистикой,
+контрольными суммами и численностью пробных окон. Готовые датасеты, модели, базы и
+отчёты относятся к локальным артефактам. Шаблон параметров окружения — в `.env.example`.
