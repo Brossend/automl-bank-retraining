@@ -1,0 +1,61 @@
+{
+  "protocol_version": 1,
+  "protocol_status": "approved_pre_holdout",
+  "experiment_id": "ab-eval-stage9-50-50",
+  "experiment_type": "evaluation",
+  "model_name": "bank-marketing-response",
+  "production_version": "1",
+  "candidate_version": "2",
+  "production_run_id": "7dbdada43fe440c2b2840612d49744e8",
+  "candidate_run_id": "c20d2bacc1c54ccaaac93de03c278203",
+  "production_sha256": "2145a39fb4161f877bb4d1771e9f929ae137b99e38845dc5017df1d07126a1b3",
+  "candidate_sha256": "2c71a4c219271805fa894d324a5942e8951c395276ea9314d52bad86901c3f55",
+  "data_fingerprint": "e9a65db7fbf2a6abc672cd8a870c8e8f4940ff0fa1c33a63df8f6b9810f490f2",
+  "training_fingerprint": "cc849f8af222fceca01d76dbdf980ea1c14e94ca0d3cd3be24da5be12240fe09",
+  "schema_version": "1.0.0",
+  "sample_size": 6785,
+  "expected_class_counts": {
+    "no": 5920,
+    "yes": 865
+  },
+  "holdout_manifest": {
+    "ab_test_features_path": "data/holdout/bank-marketing/ab_test_features.csv",
+    "ab_test_features_sha256": "d30592a5390742d781ad70ca34747836490b51869f829740a4057b954e784cc5",
+    "ab_test_labels_path": "data/holdout/bank-marketing/ab_test_labels.csv",
+    "ab_test_labels_sha256": "296db4c133cada0ae5bbffd92d8e725a1c22b6eeeec156c07bb3d144582c150d"
+  },
+  "traffic_weight_a": 50,
+  "traffic_weight_b": 50,
+  "assignment_seed": 42,
+  "assignment_algorithm": "sha256_mod_10000",
+  "assignment_unit": "feature_group_id",
+  "observation_unit": "row_id",
+  "positive_class": 1,
+  "threshold_a": 0.5,
+  "threshold_b": 0.5,
+  "primary_metric": "f1",
+  "fixed_horizon": true,
+  "early_stopping_allowed": false,
+  "alpha": 0.05,
+  "min_observed_f1_improvement": 0.02,
+  "max_observed_roc_auc_loss": 0.02,
+  "confidence_level": 0.95,
+  "bootstrap_repetitions": 10000,
+  "permutation_repetitions": 10000,
+  "statistical_random_seed": 42,
+  "srm_alpha": 0.001,
+  "required_prediction_coverage": 1.0,
+  "required_label_coverage": 1.0,
+  "statistical_algorithm_version": "1.0.0",
+  "db_path": ".runtime/ab/evaluation.sqlite3",
+  "mlflow_experiment": "bank-marketing-ab-evaluation",
+  "statistical_methods": {
+    "srm": "two_sided_exact_binomial_test_on_feature_group_id_p0_0.5",
+    "primary": "two_sided_cluster_permutation_test_on_feature_group_id_delta_f1",
+    "confidence_interval": "cluster_percentile_bootstrap_on_feature_group_id_delta_f1",
+    "secondary": [
+      "welch_t_test_on_cluster_accuracy",
+      "chi_square_and_fisher_exact_on_single_row_groups_and_row_level_diagnostic"
+    ]
+  }
+}

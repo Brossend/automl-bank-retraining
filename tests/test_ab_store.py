@@ -17,7 +17,9 @@ from src.ab_store import (
     RequestConflictError,
     StoreError,
 )
+from src.integrity import fingerprint
 from src.registry import MODEL_NAME
+from src.schema import FEATURE_COLUMNS
 
 DATA_FINGERPRINT = "e9a65db7fbf2a6abc672cd8a870c8e8f4940ff0fa1c33a63df8f6b9810f490f2"
 
@@ -223,3 +225,100 @@ def test_store_export_separates_experiments_and_surfaces_write_error(tmp_path: P
         conn.execute("DROP TABLE predictions")
     with pytest.raises(StoreError):
         store.stats("exp-alpha")
+
+
+def test_store_row_id_conflict_concurrent_mismatch_and_joined_export(tmp_path: Path) -> None:
+    store = ABStore(tmp_path / "rowid_checks.sqlite3")
+    cfg = _make_config(experiment_id="rowid-exp")
+    store.create_experiment(cfg)
+    store.set_status(cfg.experiment_id, "active")
+    assignment = assign_group(cfg, "unit-r1")
+
+    features: dict[str, object] = {
+        "age": 35,
+        "job": "management",
+        "marital": "single",
+        "education": "tertiary",
+        "default": "no",
+        "balance": 1200,
+        "housing": "yes",
+        "loan": "no",
+        "contact": "cellular",
+        "day": 15,
+        "month": "may",
+        "campaign": 2,
+        "pdays": -1,
+        "previous": 0,
+        "poutcome": "unknown",
+    }
+    input_fp = fingerprint({col: features[col] for col in FEATURE_COLUMNS})
+
+    saved, reused = store.save_prediction(
+        config=cfg,
+        request_id="req-fixed",
+        row_id="row-orig",
+        assignment_unit_id="unit-r1",
+        assignment=assignment,
+        input_fingerprint=input_fp,
+        prediction=0,
+        probability_yes=0.3,
+        latency_ms=1.2,
+    )
+    assert not reused
+    assert saved.row_id == "row-orig"
+
+    # Обычный повтор с изменённым row_id отклонён и в lookup_prediction, и в save_prediction.
+    with pytest.raises(RequestConflictError):
+        store.lookup_prediction(
+            cfg.experiment_id, "req-fixed", "unit-r1", input_fp, row_id="row-other"
+        )
+    with pytest.raises(RequestConflictError):
+        store.save_prediction(
+            config=cfg,
+            request_id="req-fixed",
+            row_id="row-other",
+            assignment_unit_id="unit-r1",
+            assignment=assignment,
+            input_fingerprint=input_fp,
+            prediction=0,
+            probability_yes=0.3,
+            latency_ms=1.0,
+        )
+
+    # Конкурентный повтор с тем же request_id, но другими row_id (row-orig vs row-alt-*).
+    def _concurrent_call(idx: int) -> str:
+        candidate_row = "row-orig" if idx == 0 else f"row-alt-{idx}"
+        try:
+            store.save_prediction(
+                config=cfg,
+                request_id="req-fixed",
+                row_id=candidate_row,
+                assignment_unit_id="unit-r1",
+                assignment=assignment,
+                input_fingerprint=input_fp,
+                prediction=0,
+                probability_yes=0.3,
+                latency_ms=1.0,
+            )
+            return "ok"
+        except RequestConflictError:
+            return "conflict"
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        outcomes = list(pool.map(_concurrent_call, range(4)))
+    assert outcomes == ["ok", "conflict", "conflict", "conflict"]
+
+    # Объединённый экспорт с 15 признаками и проверкой input_fingerprint.
+    joined_path = tmp_path / "joined_inputs.csv"
+    exported = store.export_joined_inputs(cfg.experiment_id, {"row-orig": features}, joined_path)
+    assert exported["rows"] == 1
+    assert joined_path.exists()
+    header = joined_path.read_text(encoding="utf-8").splitlines()[0].split(",")
+    for col in FEATURE_COLUMNS:
+        assert col in header
+    assert "y" not in header
+
+    with pytest.raises(StoreError):
+        store.export_joined_inputs(
+            cfg.experiment_id, {"row-orig": {**features, "age": 99}}, joined_path
+        )

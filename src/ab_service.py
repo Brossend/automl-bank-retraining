@@ -172,7 +172,11 @@ class ABRouterService:
                 raise ExperimentConflictError(
                     f"Experiment {exp_id!r} is {stored.status}, not active"
                 )
-            existing = self.store.lookup_prediction(exp_id, req_id, unit_id, input_fp)
+            if config.experiment_type == "evaluation" and row_id is None:
+                raise RequestValidationError("row_id is required for evaluation experiments")
+            existing = self.store.lookup_prediction(
+                exp_id, req_id, unit_id, input_fp, row_id=row_id
+            )
             if existing is not None:
                 return existing.response_payload(), 200
 

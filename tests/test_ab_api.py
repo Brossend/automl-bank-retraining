@@ -474,3 +474,71 @@ def test_ab_router_never_imports_holdout_loader() -> None:
         assert "HOLDOUT_DIR" not in text
         assert "holdout.csv" not in text
         assert len(FEATURE_COLUMNS) == 15
+
+
+def test_api_evaluation_requires_row_id_and_rejects_rowid_conflict(
+    tmp_path: Path, raw_csv: bytes
+) -> None:
+    settings = _test_settings(tmp_path)
+    eval_cfg = build_experiment_config(
+        experiment_id="eval-contract-test",
+        experiment_type="evaluation",
+        model_name=MODEL_NAME,
+        production_version="1",
+        candidate_version="2",
+        production_run_id="a" * 32,
+        candidate_run_id="b" * 32,
+        production_sha256="c" * 64,
+        candidate_sha256="d" * 64,
+        data_fingerprint=DATA_FINGERPRINT,
+        training_fingerprint="e" * 64,
+        traffic_weight_a=50,
+        traffic_weight_b=50,
+        assignment_seed=42,
+    )
+    store = ABStore(settings.db_path)
+    store.create_experiment(eval_cfg)
+    store.set_status(eval_cfg.experiment_id, "active")
+
+    service = ABRouterService(settings, store, _CountingCache(_build_bundle(eval_cfg, raw_csv)))
+    app = create_app(settings=settings, service=service, preload=True)
+    client: FlaskClient = app.test_client()
+
+    features = _valid_features()
+    # Для evaluation row_id обязателен -> 422
+    no_row = client.post(
+        "/predict",
+        json={
+            "experiment_id": eval_cfg.experiment_id,
+            "request_id": "eval-req-1",
+            "assignment_unit_id": "fg-eval-1",
+            "features": features,
+        },
+    )
+    assert no_row.status_code == 422
+
+    ok_resp = client.post(
+        "/predict",
+        json={
+            "experiment_id": eval_cfg.experiment_id,
+            "request_id": "eval-req-1",
+            "row_id": "row-eval-1",
+            "assignment_unit_id": "fg-eval-1",
+            "features": features,
+        },
+    )
+    assert ok_resp.status_code == 200
+
+    # Изменение row_id при повторе request_id -> 409
+    bad_row = client.post(
+        "/predict",
+        json={
+            "experiment_id": eval_cfg.experiment_id,
+            "request_id": "eval-req-1",
+            "row_id": "row-eval-other",
+            "assignment_unit_id": "fg-eval-1",
+            "features": features,
+        },
+    )
+    assert bad_row.status_code == 409
+    assert bad_row.get_json()["code"] == "request_conflict"

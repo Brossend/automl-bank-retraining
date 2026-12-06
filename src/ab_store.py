@@ -5,7 +5,7 @@ from __future__ import annotations
 import csv
 import io
 import sqlite3
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -17,7 +17,9 @@ import numpy as np
 from src.ab_assignment import GroupAssignment
 from src.ab_config import EXPERIMENT_STATUSES, ExperimentConfig
 from src.download_data import sha256, write_atomic
+from src.integrity import fingerprint
 from src.prepare_data import json_bytes
+from src.schema import FEATURE_COLUMNS
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS experiments (
@@ -439,6 +441,8 @@ class ABStore:
         request_id: str,
         assignment_unit_id: str,
         input_fingerprint: str,
+        *,
+        row_id: str | None = None,
     ) -> PredictionRecord | None:
         with self._connect() as conn:
             row = conn.execute(
@@ -446,14 +450,26 @@ class ABStore:
                 (experiment_id, request_id),
             ).fetchone()
             if row is None:
+                if row_id is not None:
+                    row_match = conn.execute(
+                        "SELECT request_id FROM predictions WHERE experiment_id = ? AND row_id = ?",
+                        (experiment_id, row_id),
+                    ).fetchone()
+                    if row_match is not None:
+                        raise RequestConflictError(
+                            f"row_id {row_id!r} already recorded under request_id "
+                            f"{row_match['request_id']!r}"
+                        )
                 return None
             record = self._row_to_prediction(row)
             if (
                 record.input_fingerprint != input_fingerprint
                 or record.assignment_unit_id != assignment_unit_id
+                or record.row_id != row_id
             ):
                 raise RequestConflictError(
-                    "request_id already used with different input features or assignment_unit_id"
+                    "request_id already used with different input features, "
+                    "assignment_unit_id, or row_id"
                 )
             return record
 
@@ -485,6 +501,9 @@ class ABStore:
             if str(exp_row["config_fingerprint"]) != config.config_fingerprint:
                 raise ExperimentConflictError("Experiment configuration fingerprint changed")
 
+            if config.experiment_type == "evaluation" and row_id is None:
+                raise ValueError("row_id is required for evaluation experiments")
+
             existing = conn.execute(
                 "SELECT * FROM predictions WHERE experiment_id = ? AND request_id = ?",
                 (config.experiment_id, request_id),
@@ -494,10 +513,11 @@ class ABStore:
                 if (
                     record.input_fingerprint != input_fingerprint
                     or record.assignment_unit_id != assignment_unit_id
+                    or record.row_id != row_id
                 ):
                     raise RequestConflictError(
-                        "request_id already used with different input features or "
-                        "assignment_unit_id"
+                        "request_id already used with different input features, "
+                        "assignment_unit_id, or row_id"
                     )
                 return record, True
 
@@ -747,3 +767,64 @@ class ABStore:
         }
         write_atomic(summary_path, json_bytes(summary_with_checksums))
         return summary_with_checksums
+
+    def export_joined_inputs(
+        self,
+        experiment_id: str,
+        features_by_row: Mapping[str, Mapping[str, object]],
+        output_path: Path,
+    ) -> dict[str, Any]:
+        """Экспорт объединённого локального журнала входов и предсказаний без метки y."""
+        self.get_experiment(experiment_id)
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT row_id, request_id, assignment_unit_id, assigned_group, "
+                "model_version, prediction, probability_yes, threshold, input_fingerprint "
+                "FROM predictions WHERE experiment_id = ? ORDER BY row_id, id",
+                (experiment_id,),
+            ).fetchall()
+
+        columns = (
+            "row_id",
+            "request_id",
+            "assignment_unit_id",
+            "assigned_group",
+            "model_version",
+            *FEATURE_COLUMNS,
+            "prediction",
+            "probability_yes",
+            "threshold",
+            "input_fingerprint",
+        )
+        buf = io.StringIO()
+        writer = csv.writer(buf, lineterminator="\n")
+        writer.writerow(columns)
+        for row in rows:
+            row_id = row["row_id"]
+            if row_id is None:
+                raise StoreError(f"Prediction {row['request_id']!r} has NULL row_id")
+            raw_features = features_by_row.get(str(row_id))
+            if raw_features is None:
+                raise StoreError(f"Missing source features for row_id {row_id!r}")
+            if set(raw_features.keys()) != set(FEATURE_COLUMNS):
+                raise StoreError(f"Source features for row_id {row_id!r} must match 15 features")
+            canonical = {name: raw_features[name] for name in FEATURE_COLUMNS}
+            if fingerprint(canonical) != str(row["input_fingerprint"]):
+                raise StoreError(f"input_fingerprint mismatch for row_id {row_id!r}")
+            writer.writerow(
+                [
+                    row_id,
+                    row["request_id"],
+                    row["assignment_unit_id"],
+                    row["assigned_group"],
+                    row["model_version"],
+                    *(canonical[col] for col in FEATURE_COLUMNS),
+                    row["prediction"],
+                    row["probability_yes"],
+                    row["threshold"],
+                    row["input_fingerprint"],
+                ]
+            )
+        payload = buf.getvalue().encode("utf-8")
+        write_atomic(output_path, payload)
+        return {"rows": len(rows), "path": str(output_path), "sha256": sha256(payload)}
