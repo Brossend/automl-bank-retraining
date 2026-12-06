@@ -19,7 +19,8 @@ from src.config import (
 )
 from src.data import assign_windows, load_development_window, prepare_records, verify_windows
 from src.download_data import DatasetError, ensure_dataset, sha256
-from src.prepare_data import MANIFEST_PATH, prepare_dataset
+from src.integrity import MANIFEST_PATH, read_manifest
+from src.prepare_data import prepare_dataset
 from src.schema import FEATURE_COLUMNS, read_raw_csv
 
 
@@ -187,7 +188,9 @@ def test_manifest_and_holdout_isolation(
     assert list(features.columns) == ["row_id", "feature_group_id", *FEATURE_COLUMNS]
     assert list(labels.columns) == ["row_id", "y"]
     assert features["row_id"].equals(labels["row_id"])
-    train = load_development_window(tmp_path, "historical_train")
+    train = load_development_window(
+        tmp_path, "historical_train", manifest=read_manifest(tmp_path, source=source)
+    )
     assert not set(train["row_id"]) & set(features["row_id"])
     assert not (tmp_path / PROCESSED_DIR / "ab_test.csv").exists()
     for holdout in ("ab_test", "ab_test_features", "../holdout"):

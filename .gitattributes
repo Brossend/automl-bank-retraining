@@ -1,1 +1,2 @@
 /config/airflow-constraints-3.11.txt text eol=lf
+/scripts/*.sh text eol=lf

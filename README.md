@@ -10,6 +10,32 @@ MLflow хранит эксперименты и версии, а Flask обсл�
 
 [Технический аудит и план эксперимента](docs/stage-1-audit.md).
 [Подготовка данных и протокол эксперимента](docs/stage-2-data.md).
+[Базовая модель A, MLflow и оценка мощности](docs/stage-3-baseline.md).
+
+## Базовая модель A
+
+Из корня репозитория в WSL или Linux с ML-окружением из раздела ниже:
+
+```bash
+bash scripts/mlflow.sh start
+bash scripts/mlflow.sh status
+export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 MPLBACKEND=Agg
+.venv-ml/bin/python -m src.train_baseline
+.venv-ml/bin/python -m src.inference --version 1 --input config/baseline-example.json
+.venv-ml/bin/python -m src.inference --version champion --input config/baseline-example.json
+```
+
+Если окружение расположено вне проекта, задайте для скрипта `MLFLOW_PYTHON` с
+абсолютным путём к Python. `bash scripts/mlflow.sh stop` останавливает
+принадлежащий проекту сервер с сохранением базы и артефактов.
+`python -m src.train_baseline --local-only` сохраняет результаты локального
+обучения без подключения к Tracking Server. Обычный запуск создаёт запись
+эксперимента и первоначальную версию либо проверяет совместимую Production-версию.
+
+Модель и метаданные сохраняются в `models/baseline/`, JSON и CSV с метриками,
+оценка мощности и сведения о Registry — в `reports/baseline/`, графики качества
+и снимки MLflow — в `reports/figures/baseline/`.
+[Локальный MLflow](http://127.0.0.1:5000)
 
 ## Установка ML-окружения и проверки
 

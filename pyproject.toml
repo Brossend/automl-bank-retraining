@@ -11,7 +11,7 @@ files = ["src", "tools", "tests"]
 strict = true
 
 [[tool.mypy.overrides]]
-module = ["matplotlib.*", "mlflow.*", "pandas.*", "pycaret.*", "sklearn.*"]
+module = ["joblib", "matplotlib.*", "mlflow.*", "pandas.*", "pycaret.*", "sklearn.*", "threadpoolctl"]
 ignore_missing_imports = true
 follow_imports = "skip"
 

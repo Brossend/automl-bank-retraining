@@ -1,0 +1,17 @@
+{
+  "age": 35,
+  "job": "management",
+  "marital": "single",
+  "education": "tertiary",
+  "default": "no",
+  "balance": -50,
+  "housing": "yes",
+  "loan": "no",
+  "contact": "cellular",
+  "day": 12,
+  "month": "may",
+  "campaign": 1,
+  "pdays": -1,
+  "previous": 0,
+  "poutcome": "unknown"
+}

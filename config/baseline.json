@@ -1,0 +1,26 @@
+{
+  "algorithm": "ExtraTreesClassifier",
+  "threshold": 0.5,
+  "cv": {"n_splits": 5, "shuffle": true, "random_state": 42},
+  "estimator": {
+    "n_estimators": 94,
+    "criterion": "gini",
+    "max_depth": 17,
+    "min_samples_split": 7,
+    "min_samples_leaf": 1,
+    "min_weight_fraction_leaf": 0.0,
+    "max_features": "sqrt",
+    "max_leaf_nodes": null,
+    "min_impurity_decrease": 0.0,
+    "bootstrap": false,
+    "oob_score": false,
+    "n_jobs": 1,
+    "random_state": 42,
+    "verbose": 0,
+    "warm_start": false,
+    "class_weight": "balanced",
+    "ccp_alpha": 0.0,
+    "max_samples": null,
+    "monotonic_cst": null
+  }
+}

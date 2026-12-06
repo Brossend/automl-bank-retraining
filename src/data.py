@@ -7,14 +7,17 @@ import pandas as pd
 from sklearn.model_selection import StratifiedGroupKFold
 
 from src.config import DEVELOPMENT_WINDOWS, PROCESSED_DIR, SPLIT_SEED, WINDOW_FOLDS
+from src.download_data import sha256
+from src.integrity import DataManifest, IntegrityError, read_manifest
 from src.schema import (
-    CATEGORIES,
     DEVELOPMENT_COLUMNS,
     FEATURE_COLUMNS,
-    ID_COLUMNS,
     LABELS,
     NUMERIC_RANGES,
+    SchemaError,
     feature_group_ids,
+    read_csv_frame,
+    validate_values,
 )
 
 
@@ -116,18 +119,33 @@ def window_counts(frame: pd.DataFrame) -> dict[str, int]:
     }
 
 
-def load_development_window(project_root: Path, window: str) -> pd.DataFrame:
+def load_development_window(
+    project_root: Path, window: str, *, manifest: DataManifest | None = None
+) -> pd.DataFrame:
     """Загрузить только один из четырёх явно разрешённых наборов для разработки."""
     if window not in DEVELOPMENT_WINDOWS:
         raise ValueError(f"Not a development window: {window}")
-    dtypes = {
-        **dict.fromkeys(NUMERIC_RANGES, "int64"),
-        **dict.fromkeys((*CATEGORIES, *ID_COLUMNS), "string"),
-        "y": "int64",
-    }
-    frame = pd.read_csv(
-        project_root / PROCESSED_DIR / f"{window}.csv", dtype=dtypes, keep_default_na=False
-    )
-    if tuple(frame.columns) != DEVELOPMENT_COLUMNS:
-        raise ValueError(f"Unexpected columns in development window: {window}")
+    manifest = manifest or read_manifest(project_root)
+    if project_root.resolve() != manifest.root:
+        raise IntegrityError("Window and manifest belong to different project roots")
+    path = PROCESSED_DIR / f"{window}.csv"
+    try:
+        content = (project_root / path).read_bytes()
+        if sha256(content) != manifest.files[path.as_posix()]:
+            raise IntegrityError(f"SHA-256 mismatch for {window}")
+        frame = validate_values(
+            read_csv_frame(content, DEVELOPMENT_COLUMNS, ","), NUMERIC_RANGES, ("0", "1")
+        )
+    except (OSError, SchemaError) as exc:
+        raise IntegrityError(f"Invalid development window {window}: {exc}") from exc
+    frame["y"] = frame["y"].astype("int64")
+    if window_counts(frame) != manifest.counts[window]:
+        raise IntegrityError(f"Data size or class distribution mismatch for {window}")
+    if (
+        not frame["row_id"].is_unique
+        or not frame["row_id"].str.fullmatch(rf"{manifest.csv_sha256}:[1-9][0-9]*").all()
+    ):
+        raise IntegrityError(f"Invalid or duplicate row_id in {window}")
+    if not frame["feature_group_id"].equals(feature_group_ids(frame.loc[:, list(FEATURE_COLUMNS)])):
+        raise IntegrityError(f"Invalid feature_group_id in {window}")
     return frame

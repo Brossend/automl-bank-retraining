@@ -26,10 +26,10 @@ from src.config import (
 from src.data import assign_windows, prepare_records, verify_windows, window_counts
 from src.data_figures import data_figures
 from src.download_data import DatasetError, ensure_dataset, sha256, verify_checksum, write_atomic
+from src.integrity import MANIFEST_PATH
 from src.schema import FEATURE_COLUMNS, ID_COLUMNS, read_raw_csv, schema_document
 
 LOGGER = logging.getLogger(__name__)
-MANIFEST_PATH = PROCESSED_DIR / "split_manifest.json"
 
 
 def json_bytes(document: object) -> bytes:

@@ -3,6 +3,7 @@
 import csv
 import hashlib
 import json
+from collections.abc import Mapping
 from io import StringIO
 from typing import Any
 
@@ -84,32 +85,46 @@ class SchemaError(ValueError):
     """Данные нарушают утверждённый контракт."""
 
 
-def read_raw_csv(content: bytes) -> pd.DataFrame:
+def read_csv_frame(content: bytes, columns: tuple[str, ...], delimiter: str) -> pd.DataFrame:
     try:
         reader = csv.reader(
-            StringIO(content.decode("utf-8"), newline=""), delimiter=";", strict=True
+            StringIO(content.decode("utf-8"), newline=""), delimiter=delimiter, strict=True
         )
-        if tuple(next(reader, ())) != RAW_COLUMNS:
+        if tuple(next(reader, ())) != columns:
             raise SchemaError(
                 "CSV header does not match the expected raw columns in canonical order"
             )
         rows = []
         for number, row in enumerate(reader, start=1):
-            if len(row) != len(RAW_COLUMNS):
+            if len(row) != len(columns):
                 raise SchemaError(f"Wrong field count in data record {number}")
             rows.append(row)
     except (UnicodeError, csv.Error) as exc:
         raise SchemaError("Invalid UTF-8 or CSV syntax") from exc
-    return validate_raw(pd.DataFrame(rows, columns=list(RAW_COLUMNS), dtype="string"))
+    return pd.DataFrame(rows, columns=list(columns), dtype="string")
+
+
+def read_raw_csv(content: bytes) -> pd.DataFrame:
+    return validate_raw(read_csv_frame(content, RAW_COLUMNS, ";"))
 
 
 def validate_raw(frame: pd.DataFrame) -> pd.DataFrame:
     if tuple(frame.columns) != RAW_COLUMNS or frame.empty:
         raise SchemaError("Expected a non-empty dataset with the canonical raw columns")
+    typed = validate_values(frame, {**NUMERIC_RANGES, "duration": (0, None)}, tuple(LABELS))
+    if set(typed["y"]) != set(LABELS):
+        raise SchemaError("Both target classes are required")
+    return typed
+
+
+def validate_values(
+    frame: pd.DataFrame,
+    ranges: Mapping[str, tuple[int | None, int | None]],
+    labels: tuple[str, ...] = (),
+) -> pd.DataFrame:
     if frame.isna().any().any() or frame.eq("").any().any():
         raise SchemaError("Missing data in the source")
     typed = frame.copy()
-    ranges = {**NUMERIC_RANGES, "duration": (0, None)}
     for name, (minimum, maximum) in ranges.items():
         text = frame[name].astype("string")
         if not text.str.fullmatch(r"(?:0|-?[1-9][0-9]*)").all():
@@ -124,14 +139,27 @@ def validate_raw(frame: pd.DataFrame) -> pd.DataFrame:
             raise SchemaError(f"Value outside the allowed range in {name}")
         typed[name] = values
 
-    for name, allowed in (*CATEGORIES.items(), ("y", tuple(LABELS))):
+    categories = {**CATEGORIES, "y": labels} if labels else CATEGORIES
+    for name, allowed in categories.items():
         if not frame[name].isin(allowed).all():
             invalid = frame.loc[~frame[name].isin(allowed), name].unique().tolist()
             raise SchemaError(f"Invalid values in {name}: {invalid[:5]}")
         typed[name] = frame[name].astype("string")
-    if set(typed["y"]) != set(LABELS):
-        raise SchemaError("Both target classes are required")
     return typed
+
+
+def prediction_frame(payload: Mapping[str, object]) -> pd.DataFrame:
+    missing = set(FEATURE_COLUMNS) - payload.keys()
+    extra = payload.keys() - set(FEATURE_COLUMNS)
+    if missing or extra:
+        raise SchemaError(
+            f"Invalid model features. Missing: {sorted(missing)}, extra: {sorted(extra)}"
+        )
+    for name in FEATURE_COLUMNS:
+        expected = int if name in NUMERIC_RANGES else str
+        if type(payload[name]) is not expected:
+            raise SchemaError(f"Expected {expected.__name__} for {name}")
+    return validate_values(pd.DataFrame([payload], columns=list(FEATURE_COLUMNS)), NUMERIC_RANGES)
 
 
 def feature_group_ids(features: pd.DataFrame) -> pd.Series:
