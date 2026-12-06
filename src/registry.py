@@ -1,6 +1,7 @@
 """Регистрация и чтение исходной Production-версии MLflow."""
 
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import mlflow
 import pandas as pd
@@ -11,14 +12,96 @@ from mlflow.exceptions import MlflowException
 from sklearn.pipeline import Pipeline
 
 from src.baseline import assert_predictions
+from src.config import SCHEMA_VERSION
+from src.download_data import sha256
+from src.schema import FEATURE_COLUMNS
 
 MODEL_NAME = "bank-marketing-response"
 ALIAS = "champion"
 PRODUCTION = "Production"
+STAGING = "Staging"
+ARCHIVED = "Archived"
+CHALLENGER = "challenger"
 
 
 class RegistryError(ValueError):
     """Публикация нарушает состояние реестра базовой модели."""
+
+
+def registry_lock_path(root: Path) -> Path:
+    return root / ".runtime/mlflow/registry.lock"
+
+
+def registry_lock(path: Path) -> FileLock:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    return FileLock(str(path), timeout=60)
+
+
+def versions_for(client: MlflowClient) -> list[ModelVersion]:
+    return list(client.search_model_versions(f"name = '{MODEL_NAME}'"))
+
+
+def aliases_for(client: MlflowClient) -> dict[str, str]:
+    return {
+        name: str(number)
+        for name, number in client.get_registered_model(MODEL_NAME).aliases.items()
+    }
+
+
+def resolve_production(client: MlflowClient) -> ModelVersion:
+    versions = [model for model in versions_for(client) if model.current_stage == PRODUCTION]
+    if len(versions) != 1:
+        raise RegistryError("Registry must have exactly one Production version")
+    model = versions[0]
+    if model.status != "READY" or aliases_for(client).get(ALIAS) != str(model.version):
+        raise RegistryError("Production must be READY and match champion")
+    return model
+
+
+def model_uri(version: str | int) -> str:
+    return f"models:/{MODEL_NAME}/{version}"
+
+
+def tracking_checksum(uri: str) -> str:
+    with TemporaryDirectory() as directory:
+        artifact = mlflow.artifacts.download_artifacts(artifact_uri=uri, dst_path=directory)
+        return sha256(Path(artifact).read_bytes())
+
+
+def validate_signature(uri: str) -> None:
+    signature = mlflow.models.get_model_info(uri).signature
+    if (
+        signature is None
+        or signature.inputs is None
+        or tuple(signature.inputs.input_names()) != FEATURE_COLUMNS
+    ):
+        raise RegistryError(f"Model signature does not declare the 15 approved features: {uri}")
+
+
+def validate_model_version(client: MlflowClient, model: ModelVersion, data_fingerprint: str) -> str:
+    expected = {
+        "data_fingerprint": data_fingerprint,
+        "schema_version": SCHEMA_VERSION,
+        "threshold": "0.5",
+        "positive_class": "1",
+        "source_run_id": model.run_id,
+        "dataset": "bank-marketing",
+    }
+    if (
+        model.status != "READY"
+        or not model.run_id
+        or any(model.tags.get(name) != value for name, value in expected.items())
+    ):
+        raise RegistryError("Model version is not READY or lacks compatible provenance")
+    run = client.get_run(model.run_id)
+    if run.info.status != "FINISHED" or not model.source.startswith(
+        run.info.artifact_uri.rstrip("/") + "/"
+    ):
+        raise RegistryError("Model artifact is not linked to its FINISHED source Run")
+    digest = tracking_checksum(f"{model_uri(model.version)}/model.pkl")
+    if model.tags.get("model_role") == "candidate" and model.tags.get("model_sha256") != digest:
+        raise RegistryError("Candidate artifact SHA-256 does not match Registry metadata")
+    return digest
 
 
 def load_registered_pipeline(name: str, version: str | int) -> Pipeline:
@@ -37,8 +120,7 @@ def register_baseline(
     examples: pd.DataFrame,
     lock_path: Path,
 ) -> tuple[ModelVersion, bool]:
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
-    with FileLock(str(lock_path), timeout=60):
+    with registry_lock(lock_path):
         return _register(client, model_uri, run_id, tags, expected_model, examples)
 
 

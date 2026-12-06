@@ -15,6 +15,19 @@ from src.retraining_trigger import Trigger
 from src.schema import DEVELOPMENT_COLUMNS, read_csv_frame
 
 STRATEGY = "historical_train_then_verified_labelled_current"
+FINGERPRINT_FIELDS = (
+    "strategy",
+    "data_fingerprint",
+    "current_window_fingerprint",
+    "historical_sha256",
+    "new_data_pool_sha256",
+    "current_sha256",
+    "ordered_rows_fingerprint",
+    "historical",
+    "current",
+    "combined",
+    "disjoint_by_row_and_group",
+)
 
 
 @dataclass(frozen=True)

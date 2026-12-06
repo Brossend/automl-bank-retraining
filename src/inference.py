@@ -51,7 +51,9 @@ def predict_registered(
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--version", required=True, help="Model version number or champion")
+    parser.add_argument(
+        "--version", required=True, help="Model version number or an alias (champion, challenger)"
+    )
     parser.add_argument(
         "--input", required=True, type=Path, help="JSON file with the 15 input features"
     )

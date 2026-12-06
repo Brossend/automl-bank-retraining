@@ -1,0 +1,7 @@
+{
+  "model_name": "bank-marketing-response",
+  "ready_timeout_seconds": 45,
+  "prediction_threshold": 0.5,
+  "max_roc_auc_loss": 0.02,
+  "min_f1_delta": 0.0
+}

@@ -2,10 +2,8 @@
 
 from dataclasses import dataclass
 from pathlib import Path
-from tempfile import TemporaryDirectory
 from typing import Any
 
-import mlflow
 import pandas as pd
 from mlflow import MlflowClient
 from numpy import float64
@@ -15,10 +13,15 @@ from sklearn.pipeline import Pipeline
 from src.baseline import feature_frame
 from src.config import PROCESSED_DIR
 from src.data import load_development_window
-from src.download_data import sha256
 from src.integrity import DataManifest, IntegrityError
 from src.metrics import Quality, evaluate, probability_yes
-from src.registry import ALIAS, MODEL_NAME, PRODUCTION, load_registered_pipeline
+from src.registry import (
+    MODEL_NAME,
+    RegistryError,
+    load_registered_pipeline,
+    resolve_production,
+    validate_model_version,
+)
 
 VALIDATION_SHA = (PROCESSED_DIR / "validation.csv").as_posix()
 
@@ -74,49 +77,41 @@ def staging_decision(
 
 
 def production_snapshot(client: MlflowClient, manifest: DataManifest) -> dict[str, Any]:
-    versions = client.search_model_versions(f"name = '{MODEL_NAME}'")
-    if len(versions) != 1:
-        raise IntegrityError("Expected only the existing Production version of the baseline")
-    model = client.get_model_version(MODEL_NAME, "1")
-    champion = client.get_model_version_by_alias(MODEL_NAME, ALIAS)
-    if (
-        model.status != "READY"
-        or model.current_stage != PRODUCTION
-        or str(champion.version) != "1"
-        or model.tags.get("data_fingerprint") != manifest.fingerprint
-        or model.tags.get("threshold") != "0.5"
-        or model.tags.get("positive_class") != "1"
-        or model.tags.get("source_run_id") != model.run_id
-    ):
-        raise IntegrityError("Production v1, champion or baseline provenance are invalid")
+    try:
+        model = resolve_production(client)
+        digest = validate_model_version(client, model, manifest.fingerprint)
+    except RegistryError as exc:
+        raise IntegrityError(str(exc)) from exc
     run = client.get_run(model.run_id)
-    if run.data.params.get("validation_sha256") != manifest.files[VALIDATION_SHA]:
+    validation_digest = model.tags.get(
+        "validation_sha256", run.data.params.get("validation_sha256")
+    )
+    if validation_digest != manifest.files[VALIDATION_SHA]:
         raise IntegrityError("Production baseline and candidate must use the same Validation file")
     return {
         "name": MODEL_NAME,
-        "version": "1",
+        "version": str(model.version),
         "status": model.status,
         "stage": model.current_stage,
-        "champion": str(champion.version),
-        "production_versions": len(versions),
+        "champion": str(model.version),
+        "production_versions": 1,
         "run_id": model.run_id,
         "artifact_source": model.source,
         "tags": model.tags,
-        "model_sha256": tracking_checksum(f"models:/{MODEL_NAME}/1/model.pkl"),
+        "model_sha256": digest,
     }
 
 
-def tracking_checksum(uri: str) -> str:
-    with TemporaryDirectory() as directory:
-        artifact = mlflow.artifacts.download_artifacts(artifact_uri=uri, dst_path=directory)
-        return sha256(Path(artifact).read_bytes())
-
-
 def compare_with_production(
-    root: Path, model: Pipeline, manifest: DataManifest, training: pd.DataFrame, threshold: float
+    root: Path,
+    model: Pipeline,
+    manifest: DataManifest,
+    training: pd.DataFrame,
+    threshold: float,
+    baseline_version: str,
 ) -> tuple[pd.DataFrame, Evaluation]:
     validation = load_development_window(root, "validation", manifest=manifest)
     if any(set(training[key]) & set(validation[key]) for key in ("row_id", "feature_group_id")):
         raise IntegrityError("Candidate training data overlap with external Validation")
-    baseline = load_registered_pipeline(MODEL_NAME, "1")
+    baseline = load_registered_pipeline(MODEL_NAME, baseline_version)
     return validation, evaluate_models(baseline, model, validation, threshold)

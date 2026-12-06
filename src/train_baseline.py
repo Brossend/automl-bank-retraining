@@ -39,7 +39,7 @@ from src.integrity import fingerprint
 from src.metrics import CLASS_ORDER, POSITIVE_CLASS
 from src.power import power_report
 from src.prepare_data import csv_bytes, json_bytes
-from src.registry import ALIAS, MODEL_NAME, register_baseline
+from src.registry import ALIAS, MODEL_NAME, register_baseline, registry_lock_path
 from src.schema import FEATURE_COLUMNS, prediction_frame
 
 LOGGER = logging.getLogger(__name__)
@@ -197,7 +197,7 @@ def log_and_register(
         tags,
         result.model,
         evaluation_inputs,
-        root / ".runtime/mlflow/baseline-registration.lock",
+        registry_lock_path(root),
     )
     tracking = {
         "tracking_uri": uri,

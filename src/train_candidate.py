@@ -25,13 +25,13 @@ from src.candidate import (
     compare_with_production,
     production_snapshot,
     staging_decision,
-    tracking_checksum,
 )
 from src.candidate_figures import candidate_figures
 from src.download_data import sha256, write_atomic
 from src.inference import LOCAL_TRACKING_URI, predict
 from src.integrity import IntegrityError, fingerprint
 from src.prepare_data import csv_bytes, json_bytes
+from src.registry import tracking_checksum
 from src.retraining_data import load_training_data
 from src.retraining_trigger import Trigger, verify_trigger
 from src.schema import prediction_frame
@@ -192,8 +192,15 @@ def train_cycle(
         search = run_automl(data.frame, configuration, tags, checkpoint, reports / "pycaret.log")
         LOGGER.info("PyCaret selected %s on grouped CV", search.selected)
         validation, evaluation = compare_with_production(
-            root, search.reloaded, trigger.manifest, data.frame, configuration.threshold
+            root,
+            search.reloaded,
+            trigger.manifest,
+            data.frame,
+            configuration.threshold,
+            before["version"],
         )
+        if production_snapshot(client, trigger.manifest) != before:
+            raise IntegrityError("Production changed during training; admission is stale")
         features = feature_frame(validation)
         assert_predictions(search.finalized, search.reloaded, features, configuration.threshold)
 
@@ -254,7 +261,7 @@ def train_cycle(
                         "verified_inputs": True,
                     },
                 ),
-                "baseline_version": "1",
+                "baseline_version": before["version"],
                 "baseline_run_id": before["run_id"],
                 "candidate_run_id": run_id,
                 "data_fingerprint": trigger.manifest.fingerprint,
@@ -376,8 +383,7 @@ def execute(args: argparse.Namespace) -> dict[str, Any]:
                 if (root / "data/holdout").resolve() in config_path.parents:
                     raise IntegrityError("Holdout cannot be used as an AutoML configuration")
                 configuration = read_automl_config(config_path)
-                identity = {
-                    **git_provenance(root),
+                stable_inputs = {
                     "configuration_fingerprint": fingerprint(configuration.document()),
                     "trigger_fingerprint": fingerprint(trigger.decision),
                     "expected_check_id": args.expected_check_id,
@@ -387,7 +393,10 @@ def execute(args: argparse.Namespace) -> dict[str, Any]:
                     result = json.loads(receipt.read_bytes())
                     if (
                         result["status"] != "completed"
-                        or result["identity"] != identity
+                        or any(
+                            result["identity"].get(key) != value
+                            for key, value in stable_inputs.items()
+                        )
                         or result["retraining_id"] != args.retraining_id
                         or result["check_id"] != args.expected_check_id
                     ):
@@ -399,6 +408,7 @@ def execute(args: argparse.Namespace) -> dict[str, Any]:
                     assert_cycle_artifacts(root, result, args)
                     result = {**result, "reused": True}
                 else:
+                    identity = {**git_provenance(root), **stable_inputs}
                     result = train_cycle(root, args, trigger, configuration, identity, uuid4().hex)
                     summary_path = root / result["reports"] / "training_manifest.json"
                     training_hash = json.loads(summary_path.read_bytes())["training_fingerprint"]

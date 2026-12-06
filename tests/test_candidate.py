@@ -8,6 +8,7 @@ import numpy as np
 import pytest
 
 from src.candidate import VALIDATION_SHA, Evaluation, production_snapshot, staging_decision
+from src.config import SCHEMA_VERSION
 from src.integrity import DataManifest, IntegrityError
 from src.metrics import evaluate
 from src.prepare_data import json_bytes
@@ -78,6 +79,7 @@ def test_retry_reuses_completed_cycle_and_rejects_corrupt_artifacts(
             "identity": args[-2],
             "retraining_id": "cycle-1",
             "check_id": "now",
+            "training_fingerprint": "training",
         }
 
     monkeypatch.setattr("src.train_candidate.train_cycle", training)
@@ -87,8 +89,25 @@ def test_retry_reuses_completed_cycle_and_rejects_corrupt_artifacts(
     folder.mkdir(parents=True)
     (folder / "execution_result.json").write_bytes(b'{"status":"completed"}')
     assert execute(args)["reused"] is False
-    assert execute(args)["reused"] is True
+    monkeypatch.setattr("src.train_candidate.git_provenance", lambda *args: {"git_sha": "later"})
+    reused = execute(args)
+    assert reused["reused"] is True
+    assert reused["identity"]["git_sha"] == "commit"
     assert len(calls) == 1
+    monkeypatch.setattr(
+        "src.train_candidate.load_training_data",
+        lambda *args: SimpleNamespace(training_fingerprint="changed"),
+    )
+    with pytest.raises(IntegrityError, match="different labelled data"):
+        execute(args)
+    monkeypatch.setattr(
+        "src.train_candidate.load_training_data",
+        lambda *args: SimpleNamespace(training_fingerprint="training"),
+    )
+    trigger.decision["changed"] = True
+    with pytest.raises(IntegrityError, match="different inputs"):
+        execute(args)
+    del trigger.decision["changed"]
     monkeypatch.setattr("src.train_candidate.assert_cycle_artifacts", assert_cycle_artifacts)
     with pytest.raises(IntegrityError, match="no artifact manifest"):
         execute(args)
@@ -108,26 +127,34 @@ def test_production_snapshot_is_read_only_and_detects_wrong_alias(
         run_id="source",
         source="runs:/source/model",
         tags={
+            "dataset": "bank-marketing",
+            "schema_version": SCHEMA_VERSION,
             "data_fingerprint": "data",
             "threshold": "0.5",
             "positive_class": "1",
             "source_run_id": "source",
         },
     )
+    extra = SimpleNamespace(version="2", current_stage="Staging")
     reads = SimpleNamespace(
-        search_model_versions=lambda *_: [version],
+        search_model_versions=lambda *_: [version, extra],
         get_model_version=lambda *_: version,
-        get_model_version_by_alias=lambda *_: SimpleNamespace(version="1"),
+        get_registered_model=lambda *_: SimpleNamespace(aliases={"champion": "1"}),
         get_run=lambda *_: SimpleNamespace(
-            data=SimpleNamespace(params={"validation_sha256": "validation"})
+            info=SimpleNamespace(status="FINISHED", artifact_uri="runs:/source"),
+            data=SimpleNamespace(params={"validation_sha256": "validation"}),
         ),
     )
     monkeypatch.setattr(
-        "src.candidate.mlflow.artifacts.download_artifacts", lambda **_: str(checkpoint)
+        "src.registry.mlflow.artifacts.download_artifacts", lambda **_: str(checkpoint)
     )
     manifest = DataManifest(tmp_path, "data", "", {VALIDATION_SHA: "validation"}, {})
     snapshot = production_snapshot(reads, manifest)
     assert snapshot == production_snapshot(reads, manifest)
-    reads.get_model_version_by_alias = lambda *_: SimpleNamespace(version="2")
+    extra.current_stage = "Production"
+    with pytest.raises(IntegrityError, match="exactly one Production"):
+        production_snapshot(reads, manifest)
+    extra.current_stage = "Archived"
+    reads.get_registered_model = lambda *_: SimpleNamespace(aliases={"champion": "2"})
     with pytest.raises(IntegrityError, match="champion"):
         production_snapshot(reads, manifest)

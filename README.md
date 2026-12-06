@@ -13,6 +13,28 @@ MLflow хранит эксперименты и версии, а Flask обсл�
 [Базовая модель A, MLflow и оценка мощности](docs/stage-3-baseline.md).
 [Мониторинг Data Drift и контракт решения](docs/stage-4-drift.md).
 [Автоматическое переобучение и оценка кандидата B](docs/stage-5-automl.md).
+[Жизненный цикл моделей в MLflow Model Registry](docs/stage-6-registry.md).
+
+## Управление Model Registry и инференс моделей
+
+В Linux/WSL из корня проекта, при запущенном локальном MLflow (`http://127.0.0.1:5000`):
+
+```bash
+export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 MPLBACKEND=Agg
+.venv-ml/bin/python -m src.manage_registry list
+.venv-ml/bin/python -m src.manage_registry status
+.venv-ml/bin/python -m src.manage_registry register-candidate --retraining-id stage5-main
+.venv-ml/bin/python -m src.manage_registry verify --version champion
+.venv-ml/bin/python -m src.manage_registry verify --version challenger
+.venv-ml/bin/python -m src.inference --version champion --input config/baseline-example.json
+.venv-ml/bin/python -m src.inference --version challenger --input config/baseline-example.json
+```
+
+`register-candidate` принимает `--retraining-id` (а также общие флаги `--tracking-uri` и
+`--project-root`), возвращает JSON со статусом `completed`, `reused`, `rejected` (код 0)
+или `failed` (код 1) и сохраняет отчёты в `reports/registry/`.
+Для `src.inference` поддерживаются числовые версии (`1`, `2`) и алиасы (`champion`,
+`challenger`), возвращающие общий контракт `{prediction, probability_yes, model_version, threshold}`.
 
 ## Автоматическое переобучение кандидата B
 
