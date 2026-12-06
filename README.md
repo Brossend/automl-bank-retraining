@@ -15,6 +15,34 @@ MLflow хранит эксперименты и версии, а Flask обсл�
 [Автоматическое переобучение и оценка кандидата B](docs/stage-5-automl.md).
 [Жизненный цикл моделей в MLflow Model Registry](docs/stage-6-registry.md).
 [Оркестрация переобучения в Apache Airflow](docs/stage-7-airflow.md).
+[Flask REST API для A/B-маршрутизации моделей](docs/stage-8-ab-router.md).
+
+## Flask A/B Router
+
+В WSL из корня проекта (при работающем MLflow на `http://127.0.0.1:5000`):
+
+```bash
+export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 MPLBACKEND=Agg
+bash scripts/flask.sh start
+bash scripts/flask.sh status
+
+/home/bross/.automl-bank-stage1/ml/bin/python -m src.manage_ab create-demo --experiment-id demo-50-50 --weight-a 50 --weight-b 50
+/home/bross/.automl-bank-stage1/ml/bin/python -m src.manage_ab activate --experiment-id demo-50-50
+curl -s http://127.0.0.1:8000/ready
+curl -s http://127.0.0.1:8000/experiments/demo-50-50/stats
+```
+
+Для полного демонстрационного прогона (`50/50`, `70/30`, проверка идемпотентности,
+ошибок валидации, перезапуска Flask, экспорта журналов, логирования в MLflow и графиков):
+
+```bash
+/home/bross/.automl-bank-stage1/ml/bin/python -m tools.demo_ab_traffic
+```
+
+Сервис использует зафиксированные числовые версии из Model Registry (`v1` Production и
+`v2` Staging), сохраняет журналы в `.runtime/ab/experiments.sqlite3`, экспортирует отчёты в
+`reports/ab/` и **не открывает** `data/holdout/` на этапе 8. Активация `evaluation`
+экспериментов заблокирована до этапа 9.
 
 ## Оркестрация в Apache Airflow
 
