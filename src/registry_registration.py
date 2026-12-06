@@ -31,6 +31,15 @@ from src.registry import (
 )
 from src.registry_receipt import ReviewedCandidate
 
+ALGORITHM_LABELS = {
+    "lightgbm": "LightGBM",
+    "gbc": "Gradient Boosting Classifier",
+    "rf": "Random Forest",
+    "et": "Extra Trees",
+    "lr": "Logistic Regression",
+    "dt": "Decision Tree",
+}
+
 
 def describe(model: ModelVersion) -> dict[str, Any]:
     return {
@@ -156,9 +165,11 @@ def register_reviewed(
     reused = bool(existing and existing.current_stage == STAGING and challenger == number)
     if number is None:
         scores = reviewed.evaluation.candidate.scores
+        algorithm_id = receipt.tags.get("algorithm", "unknown")
+        algorithm_label = ALGORITHM_LABELS.get(algorithm_id, algorithm_id)
         description = (
             "Прогноз отклика клиента на предложение банковского депозита. "
-            "Алгоритм LightGBM, источник данных UCI Bank Marketing. "
+            f"Алгоритм {algorithm_label}, источник данных UCI Bank Marketing. "
             f"Validation: F1 {scores['f1']:.6f}, ROC-AUC {scores['roc_auc']:.6f}, "
             f"Recall {scores['recall']:.6f}. "
             "Допуск в Staging: F1 не ниже Production, потеря ROC-AUC не более 0,02, "

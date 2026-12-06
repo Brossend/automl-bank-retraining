@@ -228,9 +228,23 @@ def track(
     )
 
 
-def publish_decision(root: Path, scenario: str, check_id: str, summary: dict[str, object]) -> None:
+def publish_decision(
+    root: Path,
+    scenario: str,
+    check_id: str,
+    summary: dict[str, object],
+    extra_path: Path | None = None,
+) -> None:
+    payload = json_bytes({"check_id": check_id, **summary})
     path = root / DRIFT_REPORTS / scenario / "decision.json"
-    write_atomic(path, json_bytes({"check_id": check_id, **summary}))
+    write_atomic(path, payload)
+    if extra_path is not None:
+        resolved = (
+            (root / extra_path).resolve() if not extra_path.is_absolute() else extra_path.resolve()
+        )
+        if not resolved.is_relative_to(root.resolve()):
+            raise ValueError("Decision output path escapes project root")
+        write_atomic(resolved, payload)
 
 
 def execute(args: argparse.Namespace) -> None:
@@ -245,14 +259,19 @@ def execute(args: argparse.Namespace) -> None:
         raise ValueError("Invalid scenario name or check ID")
     lock = root / ".runtime/drift.lock"
     lock.parent.mkdir(parents=True, exist_ok=True)
+    decision_out = getattr(args, "decision_out", None)
     with FileLock(str(lock), timeout=30), threadpool_limits(limits=1):
         for name in names:
-            publish_decision(root, name, check_id, decision_state(name, "running", "check_started"))
+            publish_decision(
+                root, name, check_id, decision_state(name, "running", "check_started"), decision_out
+            )
         try:
             run_commands(root, args, names, check_id)
         except Exception as exc:
             for name in names:
-                publish_decision(root, name, check_id, decision_state(name, "error", str(exc)))
+                publish_decision(
+                    root, name, check_id, decision_state(name, "error", str(exc)), decision_out
+                )
             raise
 
 
@@ -288,8 +307,9 @@ def run_commands(
             track(
                 root, args.tracking_uri, check, check_id, config, comparison=args.command == "run"
             )
+    decision_out = getattr(args, "decision_out", None)
     for check in checks:
-        publish_decision(root, check.scenario, check_id, check.summary)
+        publish_decision(root, check.scenario, check_id, check.summary, decision_out)
         LOGGER.info("%s", json.dumps({"check_id": check_id, **check.summary}))
 
 
@@ -309,6 +329,11 @@ def main(argv: Sequence[str] | None = None) -> None:
     check = commands.add_parser("check")
     check.add_argument("scenario")
     check.add_argument("--current", type=Path, help="External CSV with 15 features and no labels")
+    check.add_argument(
+        "--decision-out",
+        type=Path,
+        help="Optional run-isolated path to also write decision.json",
+    )
     commands.add_parser("run")
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")

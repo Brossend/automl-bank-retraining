@@ -79,6 +79,35 @@ def register(root: Path, client: MlflowClient, retraining_id: str) -> dict[str, 
     return result
 
 
+def review_only(root: Path, client: MlflowClient, retraining_id: str) -> dict[str, Any]:
+    try:
+        assert_no_pending_lifecycle(root)
+        manifest = read_manifest(root)
+        receipt = read_receipt(root, retraining_id, manifest)
+        reviewed = review_candidate(root, client, manifest, receipt)
+        return {
+            "status": "completed",
+            "retraining_id": retraining_id,
+            "attempt_id": receipt.attempt_id,
+            "check_id": receipt.check_id,
+            "eligible_for_staging": True,
+            "baseline_version": receipt.baseline["version"],
+            "baseline_run_id": receipt.baseline["run_id"],
+            "candidate_run_id": receipt.run_id,
+            "serving_uri": receipt.serving_uri,
+            "model_sha256": receipt.serving_sha,
+            "validation": {
+                "A": reviewed.evaluation.baseline.document(),
+                "B": reviewed.evaluation.candidate.document(),
+            },
+        }
+    except AdmissionRejected as exc:
+        return {"status": "rejected", "retraining_id": retraining_id, "reason": str(exc)}
+    except Exception as exc:
+        LOGGER.exception("Candidate review failed")
+        return {"status": "failed", "retraining_id": retraining_id, "reason": str(exc)}
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--project-root", type=Path, default=Path.cwd())
@@ -89,6 +118,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     commands.add_parser("list")
     commands.add_parser("status")
     commands.add_parser("verify").add_argument("--version", required=True)
+    commands.add_parser("review-candidate").add_argument("--retraining-id", required=True)
     commands.add_parser("register-candidate").add_argument("--retraining-id", required=True)
     arguments = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s %(message)s")
@@ -100,6 +130,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         client = MlflowClient(tracking_uri=tracking_uri, registry_uri=tracking_uri)
         if arguments.command == "register-candidate":
             result = register(root, client, arguments.retraining_id)
+        elif arguments.command == "review-candidate":
+            result = review_only(root, client, arguments.retraining_id)
         elif arguments.command == "list":
             result = {"status": "completed", **state(client)}
         else:

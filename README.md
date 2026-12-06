@@ -14,6 +14,49 @@ MLflow хранит эксперименты и версии, а Flask обсл�
 [Мониторинг Data Drift и контракт решения](docs/stage-4-drift.md).
 [Автоматическое переобучение и оценка кандидата B](docs/stage-5-automl.md).
 [Жизненный цикл моделей в MLflow Model Registry](docs/stage-6-registry.md).
+[Оркестрация переобучения в Apache Airflow](docs/stage-7-airflow.md).
+
+## Оркестрация в Apache Airflow
+
+В WSL из корня проекта (при работающем локальном MLflow на `127.0.0.1:5000`):
+
+```bash
+bash scripts/airflow.sh init
+bash scripts/airflow.sh start
+bash scripts/airflow.sh status
+```
+
+Веб-интерфейс Airflow доступен на [http://127.0.0.1:8080](http://127.0.0.1:8080)
+(пользователь `admin`, локальный пароль создаётся в `.runtime/airflow/admin_password` при `init`).
+
+Для запуска демонстрационного контура на порту `5001`:
+
+```bash
+/home/bross/.automl-bank-stage1/ml/bin/python -m orchestration.demo init
+/home/bross/.automl-bank-stage1/ml/bin/python -m orchestration.demo status
+```
+
+Проверка DAG, задач и ручной запуск через Airflow CLI (с переменными окружения из `scripts/airflow.sh`):
+
+```bash
+export AIRFLOW_HOME="$PWD/.runtime/airflow" AIRFLOW_BANK_ROOT="$PWD"
+export AIRFLOW__CORE__DAGS_FOLDER="$PWD/dags" AIRFLOW__CORE__LOAD_EXAMPLES=false
+export AIRFLOW__DATABASE__SQL_ALCHEMY_CONN="sqlite:///$PWD/.runtime/airflow/airflow.db"
+set -a && source .runtime/airflow/airflow.env && set +a
+
+airflow dags list-import-errors
+airflow dags list
+airflow tasks list bank_marketing_retraining
+airflow dags unpause bank_marketing_retraining
+airflow dags trigger bank_marketing_retraining --conf '{"scenario":"no_drift","target":"workspace"}'
+airflow dags trigger bank_marketing_retraining --conf '{"scenario":"contact_drift","target":"demo"}'
+airflow dags list-runs -d bank_marketing_retraining
+```
+
+Плановый запуск (`0 3 * * *` UTC) использует исторический replay `no_drift` на `workspace`.
+При ручном запуске в UI или CLI выберите `scenario` (`no_drift` / `contact_drift`) и
+`target` (`workspace` для MLflow `:5000` или `demo` для `:5001`). Отчёты запусков
+сохраняются в `reports/airflow/runs/<pipeline_run_id>/report.json`.
 
 ## Управление Model Registry и инференс моделей
 

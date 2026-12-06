@@ -7,11 +7,20 @@ select = ["E", "F", "I", "UP", "B"]
 
 [tool.mypy]
 python_version = "3.11"
-files = ["src", "tools", "tests"]
+files = ["src", "tools", "tests", "orchestration", "dags"]
 strict = true
 
 [[tool.mypy.overrides]]
-module = ["joblib", "matplotlib.*", "mlflow.*", "pandas.*", "pycaret.*", "sklearn.*", "threadpoolctl"]
+module = [
+    "airflow.*",
+    "joblib",
+    "matplotlib.*",
+    "mlflow.*",
+    "pandas.*",
+    "pycaret.*",
+    "sklearn.*",
+    "threadpoolctl",
+]
 ignore_missing_imports = true
 follow_imports = "skip"
 

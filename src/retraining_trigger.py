@@ -20,10 +20,24 @@ class Trigger:
     expected_check_id: str
 
 
-def verify_trigger(root: Path, scenario: str, expected_check_id: str) -> Trigger:
+def verify_trigger(
+    root: Path,
+    scenario: str,
+    expected_check_id: str,
+    decision_path: Path | None = None,
+) -> Trigger:
     if scenario not in SCENARIOS:
         raise IntegrityError("Only prepared drift scenarios can trigger retraining")
-    path = root / DRIFT_REPORTS / scenario / "decision.json"
+    if decision_path is None:
+        path = root / DRIFT_REPORTS / scenario / "decision.json"
+    else:
+        path = (
+            (root / decision_path).resolve()
+            if not decision_path.is_absolute()
+            else decision_path.resolve()
+        )
+        if not path.is_relative_to(root.resolve()):
+            raise IntegrityError("Decision path escapes project root")
     try:
         result = json.loads(path.read_bytes())
         if not isinstance(result, dict):

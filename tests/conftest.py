@@ -15,8 +15,6 @@ from urllib.request import urlopen
 
 import pytest
 
-from src.schema import RAW_COLUMNS
-
 
 @pytest.fixture
 def raw_rows() -> list[list[str]]:
@@ -49,8 +47,12 @@ def raw_rows() -> list[list[str]]:
 
 
 def make_csv(
-    rows: list[list[str]], columns: tuple[str, ...] = RAW_COLUMNS, newline: str = "\n"
+    rows: list[list[str]], columns: tuple[str, ...] | None = None, newline: str = "\n"
 ) -> bytes:
+    if columns is None:
+        from src.schema import RAW_COLUMNS
+
+        columns = RAW_COLUMNS
     buffer = StringIO()
     writer = csv.writer(buffer, delimiter=";", lineterminator=newline)
     writer.writerow(columns)

@@ -367,7 +367,12 @@ def execute(args: argparse.Namespace) -> dict[str, Any]:
         }
         save_json(result_path, state)
         try:
-            trigger = verify_trigger(root, args.scenario, args.expected_check_id)
+            trigger = verify_trigger(
+                root,
+                args.scenario,
+                args.expected_check_id,
+                getattr(args, "decision_file", None),
+            )
             if not trigger.decision["retraining_required"]:
                 if receipt.exists():
                     raise IntegrityError(
@@ -428,6 +433,12 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument("--expected-check-id", required=True)
     parser.add_argument("--retraining-id", required=True)
     parser.add_argument("--configuration", type=Path, default=Path("config/automl.json"))
+    parser.add_argument(
+        "--decision-file",
+        type=Path,
+        default=None,
+        help="Optional run-isolated monitoring decision.json path",
+    )
     parser.add_argument(
         "--tracking-uri", default=os.environ.get("MLFLOW_TRACKING_URI", LOCAL_TRACKING_URI)
     )
