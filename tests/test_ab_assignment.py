@@ -5,8 +5,11 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
+from collections.abc import Iterator
 from pathlib import Path
 
+import mlflow.tracking._model_registry.utils as mr_utils
+import mlflow.tracking._tracking_service.utils as ts_utils
 import pytest
 
 from src.ab_assignment import assign_group, compute_bucket
@@ -22,6 +25,18 @@ from src.config import SCHEMA_VERSION
 from src.manage_ab import main as manage_ab_main
 from src.metrics import POSITIVE_CLASS
 from src.registry import MODEL_NAME
+
+
+@pytest.fixture(autouse=True)
+def _restore_mlflow_uris() -> Iterator[None]:
+    prev_t = ts_utils._tracking_uri
+    prev_r = mr_utils._registry_uri
+    try:
+        yield
+    finally:
+        ts_utils._tracking_uri = prev_t
+        mr_utils._registry_uri = prev_r
+
 
 DATA_FINGERPRINT = "e9a65db7fbf2a6abc672cd8a870c8e8f4940ff0fa1c33a63df8f6b9810f490f2"
 

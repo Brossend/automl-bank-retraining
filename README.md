@@ -16,6 +16,29 @@ MLflow хранит эксперименты и версии, а Flask обсл�
 [Жизненный цикл моделей в MLflow Model Registry](docs/stage-6-registry.md).
 [Оркестрация переобучения в Apache Airflow](docs/stage-7-airflow.md).
 [Flask REST API для A/B-маршрутизации моделей](docs/stage-8-ab-router.md).
+[Независимый A/B-тест и решение о выпуске кандидата](docs/stage-9-ab-evaluation.md).
+
+## Независимый A/B-тест и оценка выпуска (Этап 9)
+
+Перед открытием контрольной выборки протокол зафиксирован в
+[config/ab_evaluation.json](config/ab_evaluation.json) и
+[docs/ab-evaluation-protocol.md](docs/ab-evaluation-protocol.md). Для запуска анализа по
+закрытому журналу или воспроизведения полной цепочки на изолированной БД `.runtime/ab/evaluation.sqlite3`:
+
+```bash
+/home/bross/.automl-bank-stage1/ml/bin/python -m src.manage_ab create-evaluation
+/home/bross/.automl-bank-stage1/ml/bin/python -m src.manage_ab --db-path .runtime/ab/evaluation.sqlite3 activate --experiment-id ab-eval-stage9-50-50
+AB_DB_PATH=.runtime/ab/evaluation.sqlite3 bash scripts/flask.sh start
+/home/bross/.automl-bank-stage1/ml/bin/python -m src.manage_ab run-evaluation-replay --workers 4
+/home/bross/.automl-bank-stage1/ml/bin/python -m src.manage_ab analyze-evaluation --close-if-complete
+/home/bross/.automl-bank-stage1/ml/bin/python -m src.manage_ab apply-evaluation-release
+```
+
+По результатам независимого replay (`6 785` запросов) наблюдался прирост F1 `+0.0254`
+(`0.4466 -> 0.4720`), однако кластерный permutation test (`p = 0.3338`) и 95% кластерный
+bootstrap CI (`[-0.0278; +0.0792]`) не подтвердили статистическую значимость, поэтому
+вынесен `verdict = "inconclusive"`: действующая `Production v1` (`@champion`) и кандидат
+`Staging v2` (`@challenger`) сохранены без promotion.
 
 ## Flask A/B Router
 

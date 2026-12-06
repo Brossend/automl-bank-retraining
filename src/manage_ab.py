@@ -21,10 +21,23 @@ from src.ab_config import (
     load_router_settings,
     validate_experiment_id,
 )
+from src.ab_evaluation import (
+    EvaluationError,
+    load_and_verify_holdout_features,
+    load_evaluation_protocol,
+    verify_experiment_against_protocol,
+)
 from src.ab_models import ModelUnavailableError, load_verified_bundle, resolve_current_pair
+from src.ab_release import (
+    apply_release_decision,
+    log_evaluation_to_mlflow,
+    run_offline_evaluation_analysis,
+)
+from src.ab_replay import ReplayError, run_http_replay
 from src.ab_store import ABStore, ExperimentConflictError, ExperimentNotFoundError
 from src.download_data import write_atomic
 from src.prepare_data import json_bytes
+from src.registry import RegistryError
 
 LOGGER = logging.getLogger(__name__)
 
@@ -96,6 +109,32 @@ def run_command(args: argparse.Namespace) -> dict[str, Any]:
         stored, reused = store.create_experiment(config)
         return {"status": "reused" if reused else "created", "experiment": stored.public_document()}
 
+    if args.command == "create-evaluation":
+        root = args.root.resolve()
+        protocol = load_evaluation_protocol(root, args.protocol)
+        if args.experiment_id and args.experiment_id != protocol.experiment_id:
+            raise EvaluationError(
+                f"Evaluation experiment_id must match protocol ({protocol.experiment_id!r})"
+            )
+        target_db = settings.db_path if args.db_path is not None else protocol.db_path
+        eval_store = ABStore(target_db)
+        for item in eval_store.list_experiments():
+            if item.config.experiment_type != "evaluation":
+                raise EvaluationError(
+                    "Evaluation SQLite database cannot mix demonstration experiments"
+                )
+        client = _client(settings)
+        resolve_current_pair(client, settings)
+        config = protocol.to_experiment_config()
+        stored, reused = eval_store.create_experiment(config)
+        verify_experiment_against_protocol(stored, protocol, client=client)
+        return {
+            "status": "reused" if reused else "created",
+            "db_path": str(target_db),
+            "protocol_sha256": protocol.file_sha256,
+            "experiment": stored.public_document(),
+        }
+
     if args.command == "show":
         valid_id = validate_experiment_id(args.experiment_id)
         return {"status": "ok", "experiment": store.get_experiment(valid_id).public_document()}
@@ -103,12 +142,12 @@ def run_command(args: argparse.Namespace) -> dict[str, Any]:
     if args.command == "activate":
         valid_id = validate_experiment_id(args.experiment_id)
         stored = store.get_experiment(valid_id)
-        if stored.config.experiment_type == "evaluation":
-            raise ExperimentConflictError(
-                "Evaluation experiments cannot be activated before Stage 9 "
-                "statistical protocol approval"
-            )
         client = _client(settings)
+        if stored.config.experiment_type == "evaluation":
+            protocol = load_evaluation_protocol(
+                args.root.resolve(), getattr(args, "protocol", None)
+            )
+            verify_experiment_against_protocol(stored, protocol, client=client)
         load_verified_bundle(client, stored.config)
         updated, reused = store.set_status(valid_id, "active")
         return {
@@ -213,6 +252,116 @@ def run_command(args: argparse.Namespace) -> dict[str, Any]:
             "mlflow_run_id": run.info.run_id,
         }
 
+    if args.command == "run-evaluation-replay":
+        root = args.root.resolve()
+        protocol = load_evaluation_protocol(root, args.protocol)
+        target_db = settings.db_path if args.db_path is not None else protocol.db_path
+        eval_store = ABStore(target_db)
+        features_df = load_and_verify_holdout_features(root, protocol)
+        base_url = args.base_url or f"http://{settings.host}:{settings.port}"
+        summary = run_http_replay(
+            base_url=base_url,
+            protocol=protocol,
+            features_df=features_df,
+            store=eval_store,
+            workers=args.workers,
+            timeout=args.timeout,
+            max_retries=args.max_retries,
+            resume=not args.no_resume,
+        )
+        out_dir = (
+            args.output_dir if args.output_dir.is_absolute() else (root / args.output_dir).resolve()
+        )
+        write_atomic(out_dir / "replay_summary.json", json_bytes(summary))
+        return {"status": "completed", "replay": summary}
+
+    if args.command == "analyze-evaluation":
+        root = args.root.resolve()
+        protocol = load_evaluation_protocol(root, args.protocol)
+        target_db = settings.db_path if args.db_path is not None else protocol.db_path
+        eval_store = ABStore(target_db)
+        evidence_dir = (
+            args.evidence_dir
+            if args.evidence_dir.is_absolute()
+            else (root / args.evidence_dir).resolve()
+        )
+        figures_dir = (
+            args.figures_dir
+            if args.figures_dir.is_absolute()
+            else (root / args.figures_dir).resolve()
+        )
+        if args.close_if_complete:
+            cur = eval_store.get_experiment(protocol.experiment_id)
+            if cur.status == "active":
+                st = eval_store.stats(protocol.experiment_id)
+                if int(st["successful_predictions"]) == protocol.sample_size:
+                    eval_store.set_status(protocol.experiment_id, "closed")
+        analysis = run_offline_evaluation_analysis(
+            root=root,
+            protocol=protocol,
+            store=eval_store,
+            evidence_dir=evidence_dir,
+            figures_dir=figures_dir,
+        )
+        return {"status": "analyzed", **analysis}
+
+    if args.command == "apply-evaluation-release":
+        root = args.root.resolve()
+        protocol_path = args.protocol or (root / "config/ab_evaluation.json")
+        protocol = load_evaluation_protocol(root, protocol_path)
+        target_db = settings.db_path if args.db_path is not None else protocol.db_path
+        eval_store = ABStore(target_db)
+        evidence_dir = (
+            args.evidence_dir
+            if args.evidence_dir.is_absolute()
+            else (root / args.evidence_dir).resolve()
+        )
+        figures_dir = (
+            args.figures_dir
+            if args.figures_dir.is_absolute()
+            else (root / args.figures_dir).resolve()
+        )
+        decision = json.loads((evidence_dir / "release_decision.json").read_bytes())
+        integrity = json.loads((evidence_dir / "integrity_checks.json").read_bytes())
+        traffic = json.loads((evidence_dir / "traffic_distribution.json").read_bytes())
+        srm = json.loads((evidence_dir / "srm_test.json").read_bytes())
+        metrics_summary = json.loads((evidence_dir / "metrics.json").read_bytes())
+        stat_tests = json.loads((evidence_dir / "statistical_tests.json").read_bytes())
+        replay_summary = json.loads((evidence_dir / "replay_summary.json").read_bytes())
+        example_features = json.loads((root / "config/baseline-example.json").read_bytes())
+
+        client = _client(settings)
+        outcome = apply_release_decision(
+            root=root,
+            client=client,
+            protocol=protocol,
+            evidence_dir=evidence_dir,
+            protocol_path=protocol_path,
+            release_decision=decision,
+            store=eval_store,
+            operation_id=args.operation_id,
+            example_features=example_features,
+            recompute_stats=True,
+        )
+        tracking = log_evaluation_to_mlflow(
+            tracking_uri=settings.tracking_uri,
+            protocol=protocol,
+            evidence_dir=evidence_dir,
+            figures_dir=figures_dir,
+            replay_summary=replay_summary,
+            integrity=integrity,
+            traffic=traffic,
+            srm=srm,
+            metrics_summary=metrics_summary,
+            perm_result=stat_tests["primary_permutation_test"],
+            boot_result=stat_tests["cluster_bootstrap"],
+            secondary_tests=stat_tests["secondary_tests"],
+            release_decision=decision,
+            registry_outcome=outcome,
+        )
+        write_atomic(evidence_dir / "tracking.json", json_bytes(tracking))
+        return {"status": "completed", "registry_outcome": outcome, "tracking": tracking}
+
     raise ValueError(f"Unsupported command: {args.command}")
 
 
@@ -231,11 +380,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     c_demo.add_argument("--seed", type=int, default=42)
     c_demo.add_argument("--config-version", type=int, default=1)
 
+    c_eval = sub.add_parser("create-evaluation")
+    c_eval.add_argument("--protocol", type=Path, default=None)
+    c_eval.add_argument("--experiment-id", default=None)
+
     c_show = sub.add_parser("show")
     c_show.add_argument("--experiment-id", required=True)
 
     c_act = sub.add_parser("activate")
     c_act.add_argument("--experiment-id", required=True)
+    c_act.add_argument("--protocol", type=Path, default=None)
 
     c_close = sub.add_parser("close")
     c_close.add_argument("--experiment-id", required=True)
@@ -254,6 +408,47 @@ def main(argv: Sequence[str] | None = None) -> int:
     c_log.add_argument("--experiment-id", required=True)
     c_log.add_argument("--summary-path", type=Path, default=None)
 
+    c_rep = sub.add_parser("run-evaluation-replay")
+    c_rep.add_argument("--protocol", type=Path, default=None)
+    c_rep.add_argument("--base-url", default=None)
+    c_rep.add_argument("--workers", type=int, default=4)
+    c_rep.add_argument("--timeout", type=float, default=15.0)
+    c_rep.add_argument("--max-retries", type=int, default=2)
+    c_rep.add_argument("--no-resume", action="store_true")
+    c_rep.add_argument(
+        "--output-dir",
+        type=Path,
+        default=Path("reports/ab/evaluation/ab-eval-stage9-50-50"),
+    )
+
+    c_ana = sub.add_parser("analyze-evaluation")
+    c_ana.add_argument("--protocol", type=Path, default=None)
+    c_ana.add_argument("--close-if-complete", action="store_true")
+    c_ana.add_argument(
+        "--evidence-dir",
+        type=Path,
+        default=Path("reports/ab/evaluation/ab-eval-stage9-50-50"),
+    )
+    c_ana.add_argument(
+        "--figures-dir",
+        type=Path,
+        default=Path("reports/figures/ab/evaluation"),
+    )
+
+    c_rel = sub.add_parser("apply-evaluation-release")
+    c_rel.add_argument("--protocol", type=Path, default=None)
+    c_rel.add_argument("--operation-id", default="stage9-ab-eval-release")
+    c_rel.add_argument(
+        "--evidence-dir",
+        type=Path,
+        default=Path("reports/ab/evaluation/ab-eval-stage9-50-50"),
+    )
+    c_rel.add_argument(
+        "--figures-dir",
+        type=Path,
+        default=Path("reports/figures/ab/evaluation"),
+    )
+
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
     try:
@@ -262,6 +457,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
     except (
         ABConfigError,
+        EvaluationError,
+        ReplayError,
+        RegistryError,
         ModelUnavailableError,
         ExperimentConflictError,
         ExperimentNotFoundError,

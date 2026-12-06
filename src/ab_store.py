@@ -768,6 +768,14 @@ class ABStore:
         write_atomic(summary_path, json_bytes(summary_with_checksums))
         return summary_with_checksums
 
+    def existing_row_ids(self, experiment_id: str) -> set[str]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT row_id FROM predictions WHERE experiment_id = ? AND row_id IS NOT NULL",
+                (experiment_id,),
+            ).fetchall()
+        return {str(row["row_id"]) for row in rows}
+
     def export_joined_inputs(
         self,
         experiment_id: str,
