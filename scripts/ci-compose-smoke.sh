@@ -36,11 +36,12 @@ if (( test_status != 0 )); then
     exit "$test_status"
 fi
 
-run_id=$(docker compose exec -T mlflow /opt/venv/ml/bin/python - "$GIT_SHA" <<'PY'
+run_id=$(docker compose exec -T -e MLFLOW_TRACKING_URI=http://127.0.0.1:5000 \
+    mlflow /opt/venv/ml/bin/python - "$GIT_SHA" <<'PY'
 import sys
 from mlflow import MlflowClient
 
-client = MlflowClient(tracking_uri="http://127.0.0.1:5000")
+client = MlflowClient()
 experiment_id = client.create_experiment("ci-restart-persistence")
 run = client.create_run(experiment_id, tags={"ci.commit": sys.argv[1]})
 client.log_text(run.info.run_id, sys.argv[1], "commit.txt")
@@ -69,13 +70,14 @@ docker compose down
 docker compose up -d --no-build --wait --wait-timeout 240
 check_health
 
-docker compose exec -T mlflow /opt/venv/ml/bin/python - "$run_id" "$GIT_SHA" <<'PY'
+docker compose exec -T -e MLFLOW_TRACKING_URI=http://127.0.0.1:5000 \
+    mlflow /opt/venv/ml/bin/python - "$run_id" "$GIT_SHA" <<'PY'
 import sys
 from pathlib import Path
 from mlflow import MlflowClient
 
 run_id, commit = sys.argv[1:]
-client = MlflowClient(tracking_uri="http://127.0.0.1:5000")
+client = MlflowClient()
 run = client.get_run(run_id)
 assert run.info.status == "FINISHED"
 assert run.data.tags["ci.commit"] == commit
