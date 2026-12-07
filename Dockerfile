@@ -55,7 +55,7 @@ COPY --chown=mlops:mlops scripts ./scripts
 COPY --chown=mlops:mlops tools ./tools
 COPY --chown=mlops:mlops tests ./tests
 COPY --chown=mlops:mlops docker ./docker
-COPY --chown=mlops:mlops pyproject.toml README.md main.py ./
+COPY --chown=mlops:mlops pyproject.toml README.md ./
 
 RUN sed -i 's/\r$//' /app/scripts/*.sh /app/docker/*.sh \
     && chmod +x /app/scripts/*.sh /app/docker/*.sh \

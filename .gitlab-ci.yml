@@ -85,7 +85,8 @@ airflow-tests:
     - uv venv .venv-airflow --python /usr/local/bin/python
     - >-
       uv pip install --python .venv-airflow/bin/python
-      -c config/airflow-constraints-3.11.txt -r config/requirements-airflow.txt pytest==8.4.2
+      -c config/airflow-constraints-3.11.txt -r config/requirements-airflow.txt
+    - uv pip install --python .venv-airflow/bin/python pytest==8.4.2
     - uv pip check --python .venv-airflow/bin/python
     - >-
       .venv-airflow/bin/python -m pytest -q
