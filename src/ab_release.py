@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 from datetime import UTC, datetime
+from math import isclose
 from pathlib import Path
 from typing import Any
 
@@ -19,10 +20,11 @@ from src.ab_evaluation import (
     load_and_verify_holdout_features,
     load_and_verify_holdout_labels,
     load_evaluation_protocol,
+    read_closed_snapshot,
     verify_closed_journal_and_join,
-    verify_experiment_against_protocol,
 )
 from src.ab_evaluation_figures import generate_evaluation_figures
+from src.ab_models import verify_registry_topology
 from src.ab_statistics import (
     business_interpretation,
     cluster_bootstrap,
@@ -221,6 +223,8 @@ class ArtifactReleaseVerifier:
             raise RegistryError(
                 "Skipping statistics recomputation is forbidden in release verification"
             )
+        if require_promote and self.client is None:
+            raise RegistryError("Promotion requires a live MLflow Registry client")
 
         decision_path = self.evidence_dir / "release_decision.json"
         config_path = self.evidence_dir / "experiment_config.json"
@@ -246,14 +250,7 @@ class ArtifactReleaseVerifier:
         except EvaluationError as exc:
             raise RegistryError(f"Approved evaluation protocol validation failed: {exc}") from exc
 
-        trusted_anchor = self.expected_protocol_sha256
-        if protocol.experiment_id == HISTORICAL_EVAL_EXPERIMENT_ID:
-            trusted_anchor = HISTORICAL_PROTOCOL_SHA256
-        if trusted_anchor is not None and protocol.file_sha256 != trusted_anchor:
-            raise RegistryError(
-                f"Evaluation protocol SHA-256 mismatch against trusted anchor: "
-                f"{protocol.file_sha256} != {trusted_anchor}"
-            )
+        trusted_protocol = self._verify_protocol_anchor(protocol, require_promote=require_promote)
 
         proto_snap = dict(self._load_json(protocol_snap_path))
         if (
@@ -275,22 +272,16 @@ class ArtifactReleaseVerifier:
             raise RegistryError("Experiment config fingerprint disagrees with protocol")
 
         eval_store = self.store if self.store is not None else ABStore(protocol.db_path)
-        try:
-            stored = eval_store.get_experiment(protocol.experiment_id)
-            verify_experiment_against_protocol(stored, protocol, client=self.client)
-        except Exception as exc:
-            raise RegistryError(f"SQLite experiment validation failed: {exc}") from exc
-        if stored.status != "closed":
-            raise RegistryError(f"SQLite experiment status is {stored.status!r}, expected 'closed'")
-
-        pred_df = pd.read_csv(pred_log_path, dtype=str, keep_default_na=False)
-        if len(pred_df) != protocol.sample_size:
-            raise RegistryError("Closed prediction_log.csv row count disagrees with protocol")
-        db_row_ids = eval_store.existing_row_ids(protocol.experiment_id)
-        if db_row_ids != set(pred_df["row_id"].astype(str)):
-            raise RegistryError("prediction_log.csv row_ids disagree with SQLite predictions")
+        authoritative_store = eval_store.db_path.resolve() == protocol.db_path
+        if require_promote and not authoritative_store:
+            raise RegistryError(
+                "Promotion requires the SQLite store pinned by the approved protocol"
+            )
 
         try:
+            snapshot = read_closed_snapshot(eval_store, protocol)
+            if exp_config != snapshot.experiment.public_document():
+                raise EvaluationError("experiment_config.json disagrees with the closed SQLite row")
             features_df = load_and_verify_holdout_features(
                 self.root,
                 protocol,
@@ -305,7 +296,7 @@ class ArtifactReleaseVerifier:
                 verify_manifest=self.verify_manifest,
             )
             rebuilt_df, integrity = verify_closed_journal_and_join(
-                store=eval_store,
+                snapshot=snapshot,
                 protocol=protocol,
                 features_df=features_df,
                 labels_df=labels_df,
@@ -325,20 +316,24 @@ class ArtifactReleaseVerifier:
             "row_id",
             "request_id",
             "assignment_unit_id",
+            "assignment_bucket",
             "assigned_group",
             "model_version",
+            "model_run_id",
+            "model_sha256",
+            "configuration_fingerprint",
             "input_fingerprint",
             "prediction",
             "y",
         ):
             if not rebuilt_cmp[col].astype(str).equals(joined_cmp[col].astype(str)):
                 raise RegistryError(f"joined_evaluation.csv column {col!r} was tampered or stale")
-        prob_diff = (
-            rebuilt_cmp["probability_yes"].astype(float)
-            - joined_cmp["probability_yes"].astype(float)
-        ).abs()
-        if float(prob_diff.max()) > 1e-12:
-            raise RegistryError("joined_evaluation.csv probabilities disagree with closed log")
+        for col in ("probability_yes", "threshold"):
+            diff = (rebuilt_cmp[col].astype(float) - joined_cmp[col].astype(float)).abs()
+            if not bool((diff <= 1e-12).all()):
+                raise RegistryError(
+                    f"joined_evaluation.csv {col!r} values disagree with closed log"
+                )
 
         versions_verified = (
             binding.production_version == protocol.production_version
@@ -351,6 +346,9 @@ class ArtifactReleaseVerifier:
         if self.client is not None:
             mlflow.set_tracking_uri(str(self.client.tracking_uri))
             mlflow.set_registry_uri(str(self.client.tracking_uri))
+            # Lifecycle checks topology on entry and against checkpoints on recovery.
+            if not require_promote:
+                verify_registry_topology(self.client, expected_cfg)
             mv_a = self.client.get_model_version(MODEL_NAME, binding.production_version)
             mv_b = self.client.get_model_version(MODEL_NAME, binding.candidate_version)
             sha_a = validate_model_version(self.client, mv_a, protocol.data_fingerprint)
@@ -358,7 +356,11 @@ class ArtifactReleaseVerifier:
             validate_signature(f"models:/{MODEL_NAME}/{binding.production_version}")
             validate_signature(f"models:/{MODEL_NAME}/{binding.candidate_version}")
             versions_verified = versions_verified and (
-                sha_a == binding.production_sha256 and sha_b == binding.candidate_sha256
+                sha_a == binding.production_sha256
+                and sha_b == binding.candidate_sha256
+                and mv_a.run_id == protocol.production_run_id
+                and mv_b.run_id == protocol.candidate_run_id
+                and mv_b.tags.get("training_fingerprint") == protocol.training_fingerprint
             )
 
         expected_binding = build_release_binding(
@@ -406,16 +408,19 @@ class ArtifactReleaseVerifier:
             raise RegistryError("Decision experiment_id disagrees with protocol")
         if decision.get("statistical_algorithm_version") != protocol.statistical_algorithm_version:
             raise RegistryError("Statistical algorithm version mismatch in release decision")
-        if decision.get("verdict") != recomputed["verdict"] or bool(
-            decision.get("promote_allowed")
-        ) != bool(recomputed["promote_allowed"]):
+        if (
+            decision.get("verdict") != recomputed["verdict"]
+            or decision.get("promote_allowed") is not recomputed["promote_allowed"]
+        ):
             raise RegistryError(
                 f"Saved release_decision verdict {decision.get('verdict')!r} disagrees with "
                 f"recomputed verdict {recomputed['verdict']!r}"
             )
         for key, val in recomputed["summary_numbers"].items():
             saved_val = decision.get("summary_numbers", {}).get(key)
-            if saved_val is None or abs(float(saved_val) - float(val)) > 1e-12:
+            if saved_val is None or not isclose(
+                float(saved_val), float(val), rel_tol=0.0, abs_tol=1e-12
+            ):
                 raise RegistryError(f"Saved decision metric {key!r} disagrees with recomputation")
 
         if require_promote and (
@@ -433,7 +438,14 @@ class ArtifactReleaseVerifier:
             "integrity": integrity,
             "srm": srm,
             "recomputed_verdict": recomputed["verdict"],
-            "promote_allowed": recomputed["promote_allowed"],
+            "promote_allowed": (
+                recomputed["promote_allowed"]
+                and self.client is not None
+                and trusted_protocol
+                and authoritative_store
+            ),
+            "registry_verified": self.client is not None,
+            "trusted_protocol_verified": trusted_protocol,
             "checks": recomputed["checks"],
             "summary_numbers": recomputed["summary_numbers"],
             "reasons": recomputed["reasons"],
@@ -444,6 +456,20 @@ class ArtifactReleaseVerifier:
 
     def audit(self, decision_id: str, binding: ReleaseBinding) -> dict[str, Any]:
         return self._run_verification(decision_id, binding, require_promote=False)
+
+    def _verify_protocol_anchor(
+        self, protocol: EvaluationProtocol, *, require_promote: bool
+    ) -> bool:
+        anchor = self.expected_protocol_sha256
+        if protocol.experiment_id == HISTORICAL_EVAL_EXPERIMENT_ID:
+            anchor = HISTORICAL_PROTOCOL_SHA256
+        if anchor is None:
+            if require_promote:
+                raise RegistryError("Promotion requires a trusted protocol SHA-256 anchor")
+            return False
+        elif protocol.file_sha256 != anchor:
+            raise RegistryError("Evaluation protocol SHA-256 mismatch against trusted anchor")
+        return True
 
     @staticmethod
     def _load_json(path: Path) -> Any:
@@ -467,6 +493,7 @@ def apply_release_decision(
     features_path: Path | None = None,
     labels_path: Path | None = None,
     verify_manifest: bool = True,
+    expected_protocol_sha256: str | None = None,
 ) -> dict[str, Any]:
     """Применить итог A/B к MLflow Model Registry (promote только при verdict=='promote')."""
     before_topology = topology(client)
@@ -501,19 +528,13 @@ def apply_release_decision(
             raise RegistryError(
                 "Skipping statistics recomputation is forbidden in release promotion"
             )
-        for active_exp in store.list_experiments(status="active"):
-            if (
-                active_exp.config.production_version == protocol.production_version
-                and active_exp.config.candidate_version == protocol.candidate_version
-            ):
-                store.set_status(active_exp.config.experiment_id, "closed")
         verifier = ArtifactReleaseVerifier(
             evidence_dir=evidence_dir,
             protocol_path=protocol_path,
             root=root,
             store=store,
             client=client,
-            expected_protocol_sha256=protocol.file_sha256,
+            expected_protocol_sha256=expected_protocol_sha256,
             features_path=features_path,
             labels_path=labels_path,
             verify_manifest=verify_manifest,
@@ -525,6 +546,12 @@ def apply_release_decision(
             decision_id=str(release_decision["decision_id"]),
             binding=binding,
         )
+        for active_exp in store.list_experiments(status="active"):
+            if (
+                active_exp.config.production_version == protocol.production_version
+                and active_exp.config.candidate_version == protocol.candidate_version
+            ):
+                store.set_status(active_exp.config.experiment_id, "closed")
         after_topology = topology(client)
         prod_after = resolve_production(client)
         pred_out, pred_ver, pred_thr = predict_registered(
@@ -695,11 +722,7 @@ def run_offline_evaluation_analysis(
     verify_manifest: bool = True,
 ) -> dict[str, Any]:
     """Закрытый анализ завершённого A/B-эксперимента, воспроизводимый при повторном запуске."""
-    stored = store.get_experiment(protocol.experiment_id)
-    if stored.status != "closed":
-        raise EvaluationError(
-            f"Evaluation experiment {protocol.experiment_id!r} must be closed before analysis"
-        )
+    snapshot = read_closed_snapshot(store, protocol)
 
     evidence_dir.mkdir(parents=True, exist_ok=True)
     figures_dir.mkdir(parents=True, exist_ok=True)
@@ -741,7 +764,7 @@ def run_offline_evaluation_analysis(
 
     # 4. Строгая проверка закрытого журнала и объединение 1-to-1 по row_id.
     joined_df, integrity = verify_closed_journal_and_join(
-        store=store,
+        snapshot=snapshot,
         protocol=protocol,
         features_df=features_df,
         labels_df=labels_df,

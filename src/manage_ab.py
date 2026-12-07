@@ -343,6 +343,7 @@ def run_command(args: argparse.Namespace) -> dict[str, Any]:
             operation_id=args.operation_id,
             example_features=example_features,
             recompute_stats=True,
+            expected_protocol_sha256=args.expected_protocol_sha256,
         )
         tracking = log_evaluation_to_mlflow(
             tracking_uri=settings.tracking_uri,
@@ -391,6 +392,7 @@ def run_command(args: argparse.Namespace) -> dict[str, Any]:
             store=eval_store,
             client=client,
             recompute_stats=True,
+            expected_protocol_sha256=args.expected_protocol_sha256,
         )
         audit_report = verifier.audit(str(decision["decision_id"]), binding)
         if args.output:
@@ -473,6 +475,9 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     c_rel = sub.add_parser("apply-evaluation-release")
     c_rel.add_argument("--protocol", type=Path, default=None)
+    c_rel.add_argument(
+        "--expected-protocol-sha256", help="Trusted SHA-256 of the approved protocol"
+    )
     c_rel.add_argument("--operation-id", default="stage9-ab-eval-release")
     c_rel.add_argument(
         "--evidence-dir",
@@ -487,6 +492,9 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     c_aud = sub.add_parser("audit-evaluation")
     c_aud.add_argument("--protocol", type=Path, default=None)
+    c_aud.add_argument(
+        "--expected-protocol-sha256", help="Trusted SHA-256 of the approved protocol"
+    )
     c_aud.add_argument(
         "--evidence-dir",
         type=Path,

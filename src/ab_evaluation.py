@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import dataclass
+from io import BytesIO
+from math import isclose
 from pathlib import Path
 from typing import Any
 
@@ -18,7 +20,15 @@ from src.ab_config import (
     build_experiment_config,
 )
 from src.ab_models import verify_registry_topology
-from src.ab_store import ABStore, StoredExperiment
+from src.ab_store import (
+    ABStore,
+    ClosedExperimentSnapshot,
+    ExperimentConflictError,
+    ExperimentNotFoundError,
+    PredictionRecord,
+    StoredExperiment,
+    StoreError,
+)
 from src.config import PROCESSED_DIR, SCHEMA_VERSION
 from src.download_data import sha256
 from src.integrity import fingerprint, read_manifest
@@ -457,28 +467,66 @@ def features_map_from_frame(features_df: pd.DataFrame) -> dict[str, dict[str, ob
     return mapping
 
 
+JOURNAL_EXACT_FIELDS = (
+    "experiment_id",
+    "row_id",
+    "request_id",
+    "assignment_unit_id",
+    "assignment_bucket",
+    "assigned_group",
+    "model_name",
+    "model_version",
+    "model_run_id",
+    "model_sha256",
+    "configuration_fingerprint",
+    "input_fingerprint",
+    "prediction",
+    "status",
+)
+JOURNAL_FLOAT_FIELDS = ("probability_yes", "threshold")
+JOURNAL_FLOAT_ATOL = 1e-12
+
+
+def _check_logged_prediction(exported: dict[str, Any], original: PredictionRecord) -> None:
+    for field in JOURNAL_EXACT_FIELDS:
+        if exported[field] != str(getattr(original, field)):
+            raise EvaluationError(f"SQLite prediction mismatch for {original.row_id!r}: {field}")
+    for field in JOURNAL_FLOAT_FIELDS:
+        try:
+            value = float(exported[field])
+        except (TypeError, ValueError) as exc:
+            raise EvaluationError(f"Invalid number in prediction_log.csv: {field}") from exc
+        if not isclose(value, getattr(original, field), rel_tol=0.0, abs_tol=JOURNAL_FLOAT_ATOL):
+            raise EvaluationError(f"SQLite prediction mismatch for {original.row_id!r}: {field}")
+
+
+def read_closed_snapshot(store: ABStore, protocol: EvaluationProtocol) -> ClosedExperimentSnapshot:
+    try:
+        snapshot = store.closed_snapshot(protocol.experiment_id)
+    except (ExperimentConflictError, ExperimentNotFoundError, StoreError) as exc:
+        raise EvaluationError(f"Cannot read closed SQLite experiment: {exc}") from exc
+    verify_experiment_against_protocol(snapshot.experiment, protocol)
+    return snapshot
+
+
 def verify_closed_journal_and_join(
     *,
-    store: ABStore,
+    snapshot: ClosedExperimentSnapshot,
     protocol: EvaluationProtocol,
     features_df: pd.DataFrame,
     labels_df: pd.DataFrame,
     prediction_log_path: Path,
 ) -> tuple[pd.DataFrame, dict[str, Any]]:
     """Проверить закрытый журнал предсказаний и объединить 1-to-1 с признаками и метками."""
-    stored = store.get_experiment(protocol.experiment_id)
-    verify_experiment_against_protocol(stored, protocol)
-    if stored.status != "closed":
-        raise EvaluationError(
-            f"Experiment {protocol.experiment_id!r} must be closed before label evaluation "
-            f"(status={stored.status!r})"
-        )
+    stored = snapshot.experiment
 
     if not prediction_log_path.is_file():
         raise EvaluationError(f"Exported prediction_log.csv not found: {prediction_log_path}")
     log_bytes = prediction_log_path.read_bytes()
     log_sha256 = sha256(log_bytes)
-    pred_df = pd.read_csv(prediction_log_path, dtype=str, keep_default_na=False)
+    pred_df = pd.read_csv(BytesIO(log_bytes), dtype=str, keep_default_na=False)
+    if not set((*JOURNAL_EXACT_FIELDS, *JOURNAL_FLOAT_FIELDS)).issubset(pred_df.columns):
+        raise EvaluationError("prediction_log.csv is missing required prediction fields")
     if len(pred_df) != protocol.sample_size:
         raise EvaluationError(
             f"Expected {protocol.sample_size} predictions in closed journal, got {len(pred_df)}"
@@ -490,6 +538,13 @@ def verify_closed_journal_and_join(
         for r in features_df[["row_id", "feature_group_id"]].to_dict(orient="records")
     }
     config = stored.config
+    originals = {row.row_id: row for row in snapshot.predictions}
+    if (
+        None in originals
+        or len(originals) != len(snapshot.predictions)
+        or set(originals) != set(pred_df["row_id"])
+    ):
+        raise EvaluationError("prediction_log.csv row_ids disagree with SQLite predictions")
 
     seen_rows: set[str] = set()
     group_by_unit: dict[str, str] = {}
@@ -502,6 +557,8 @@ def verify_closed_journal_and_join(
         if row_id in seen_rows or row_id not in feature_rows:
             raise EvaluationError(f"Duplicate or extraneous row_id in prediction log: {row_id!r}")
         seen_rows.add(row_id)
+        original = originals[row_id]
+        _check_logged_prediction(rec, original)
 
         if expected_groups[row_id] != unit_id:
             raise EvaluationError(f"assignment_unit_id mismatch for row_id {row_id!r}")
@@ -533,7 +590,13 @@ def verify_closed_journal_and_join(
         prob = float(rec["probability_yes"])
         pred = int(rec["prediction"])
         threshold = float(rec["threshold"])
-        if threshold != expected_assign.threshold or not 0.0 <= prob <= 1.0:
+        if (
+            not isclose(
+                threshold, expected_assign.threshold, rel_tol=0.0, abs_tol=JOURNAL_FLOAT_ATOL
+            )
+            or not 0.0 <= prob <= 1.0
+            or not 0.0 <= original.probability_yes <= 1.0
+        ):
             raise EvaluationError(f"Invalid probability or threshold for row_id {row_id!r}")
         expected_pred = 1 if prob >= threshold else 0
         if pred != expected_pred:
@@ -554,19 +617,18 @@ def verify_closed_journal_and_join(
                 "configuration_fingerprint": config.config_fingerprint,
                 "input_fingerprint": expected_input_fp,
                 "prediction": pred,
-                "probability_yes": prob,
-                "threshold": threshold,
-                "latency_ms": float(rec["latency_ms"]),
+                "probability_yes": original.probability_yes,
+                "threshold": original.threshold,
+                "latency_ms": original.latency_ms,
             }
         )
 
     if seen_rows != set(feature_rows.keys()):
         raise EvaluationError("Closed journal row_id set does not match holdout features")
 
-    stats = store.stats(protocol.experiment_id)
-    if int(stats["failed_requests"]) != 0:
+    if snapshot.failed_requests != 0:
         raise EvaluationError(
-            f"Evaluation journal contains unresolved/recorded failures: {stats['failed_requests']}"
+            f"Evaluation journal contains unresolved/recorded failures: {snapshot.failed_requests}"
         )
 
     parsed_df = pd.DataFrame(parsed_records)
@@ -583,7 +645,8 @@ def verify_closed_journal_and_join(
         "unique_row_ids": len(merged),
         "prediction_coverage": len(parsed_df) / protocol.sample_size,
         "label_coverage": len(labels_df) / protocol.sample_size,
-        "unresolved_failures": int(stats["failed_requests"]),
+        "unresolved_failures": snapshot.failed_requests,
+        "sqlite_predictions_verified": len(originals),
         "prediction_log_sha256": log_sha256,
         "features_sha256": features_df.attrs.get(
             "features_sha256", protocol.ab_test_features_sha256

@@ -203,6 +203,13 @@ class PredictionRecord:
         }
 
 
+@dataclass(frozen=True)
+class ClosedExperimentSnapshot:
+    experiment: StoredExperiment
+    predictions: tuple[PredictionRecord, ...]
+    failed_requests: int
+
+
 class ABStore:
     def __init__(self, db_path: Path) -> None:
         self.db_path = db_path
@@ -775,6 +782,34 @@ class ABStore:
                 (experiment_id,),
             ).fetchall()
         return {str(row["row_id"]) for row in rows}
+
+    def closed_snapshot(self, experiment_id: str) -> ClosedExperimentSnapshot:
+        """Прочитать состояние, прогнозы и сбои из одного снимка SQLite."""
+        with self._connect() as conn:
+            conn.execute("BEGIN")
+            row = conn.execute(
+                "SELECT * FROM experiments WHERE experiment_id = ?", (experiment_id,)
+            ).fetchone()
+            if row is None:
+                raise ExperimentNotFoundError(experiment_id)
+            experiment = self._row_to_experiment(row)
+            if experiment.status != "closed":
+                raise ExperimentConflictError(
+                    f"Experiment {experiment_id!r} must be closed (status={experiment.status!r})"
+                )
+            predictions = tuple(
+                self._row_to_prediction(prediction)
+                for prediction in conn.execute(
+                    "SELECT * FROM predictions WHERE experiment_id = ?", (experiment_id,)
+                )
+            )
+            failed_requests = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM request_failures WHERE experiment_id = ?",
+                    (experiment_id,),
+                ).fetchone()[0]
+            )
+        return ClosedExperimentSnapshot(experiment, predictions, failed_requests)
 
     def export_joined_inputs(
         self,

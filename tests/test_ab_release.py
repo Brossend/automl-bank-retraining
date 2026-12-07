@@ -39,6 +39,7 @@ from src.data import prepare_records
 from src.download_data import sha256, write_atomic
 from src.integrity import fingerprint
 from src.metrics import POSITIVE_CLASS
+from src.prepare_data import json_bytes
 from src.registry import (
     ALIAS,
     ARCHIVED,
@@ -430,6 +431,71 @@ def test_isolated_release_verifier_promote_and_tamper_rejection(
     orig_cfg = (evidence_dir / "experiment_config.json").read_bytes()
     orig_proto = proto_path.read_bytes()
 
+    verifier_options: dict[str, Any] = {
+        "evidence_dir": evidence_dir,
+        "protocol_path": proto_path,
+        "root": tmp_path,
+        "store": store,
+        "features_path": feat_path,
+        "labels_path": lbl_path,
+        "verify_manifest": False,
+    }
+    no_anchor = ArtifactReleaseVerifier(**verifier_options, client=client)
+    with pytest.raises(RegistryError, match="trusted protocol SHA-256 anchor"):
+        no_anchor.verify(decision["decision_id"], bad_binding)
+    offline = ArtifactReleaseVerifier(
+        **verifier_options, expected_protocol_sha256=proto.file_sha256
+    )
+    with pytest.raises(RegistryError, match="live MLflow Registry client"):
+        offline.verify(decision["decision_id"], bad_binding)
+    offline_audit = offline.audit(decision["decision_id"], bad_binding)
+    assert offline_audit["audit_passed"]
+    assert offline_audit["recomputed_verdict"] == "promote"
+    assert not offline_audit["promote_allowed"]
+    assert not offline_audit["registry_verified"]
+    untrusted_db_verifier = ArtifactReleaseVerifier(
+        **{**verifier_options, "store": ABStore(tmp_path / "unpinned.sqlite3")},
+        client=client,
+        expected_protocol_sha256=proto.file_sha256,
+    )
+    with pytest.raises(RegistryError, match="SQLite store pinned"):
+        untrusted_db_verifier.verify(decision["decision_id"], bad_binding)
+
+    def registry_unavailable(*args: Any, **kwargs: Any) -> None:
+        raise RegistryError("Registry verification unavailable")
+
+    with monkeypatch.context() as fault:
+        fault.setattr("src.ab_release.validate_model_version", registry_unavailable)
+        with pytest.raises(RegistryError, match="Registry verification unavailable"):
+            tampered_verifier.verify(decision["decision_id"], bad_binding)
+
+    # Подмена обоих журналов сохраняет строки, маршрутизацию и правило порога.
+    log_path = evidence_dir / "prediction_log.csv"
+    joined_path = evidence_dir / "joined_evaluation.csv"
+    log = pd.read_csv(log_path, dtype=str, keep_default_na=False)
+    joined = pd.read_csv(joined_path, dtype=str, keep_default_na=False)
+    row_id = log.at[0, "row_id"]
+    new_prediction = 1 - int(log.at[0, "prediction"])
+    new_probability = "0.99" if new_prediction else "0.01"
+    for path, frame in ((log_path, log), (joined_path, joined)):
+        match = frame["row_id"] == row_id
+        frame.loc[match, "prediction"] = str(new_prediction)
+        frame.loc[match, "probability_yes"] = new_probability
+        write_atomic(path, frame.to_csv(index=False, lineterminator="\n").encode())
+    integrity_path = evidence_dir / "integrity_checks.json"
+    original_integrity = integrity_path.read_bytes()
+    forged_integrity = json.loads(original_integrity)
+    forged_integrity["prediction_log_sha256"] = sha256(log_path.read_bytes())
+    write_atomic(integrity_path, json_bytes(forged_integrity))
+    for path in (log_path, joined_path, integrity_path):
+        _update_manifest_hash(path.name, path.read_bytes())
+    with pytest.raises(RegistryError, match="SQLite prediction mismatch.*prediction"):
+        tampered_verifier.verify(decision["decision_id"], bad_binding)
+    write_atomic(log_path, orig_log)
+    write_atomic(joined_path, orig_joined)
+    write_atomic(integrity_path, original_integrity)
+    write_atomic(evidence_dir / "evidence_manifest.json", orig_manifest)
+
     # 1. Изменение фактических меток y в joined_evaluation.csv + пересчёт manifest
     j_df = pd.read_csv(evidence_dir / "joined_evaluation.csv")
     j_bad_y = j_df.copy()
@@ -514,7 +580,7 @@ def test_isolated_release_verifier_promote_and_tamper_rejection(
         col: (int(sub_feats.iloc[0][col]) if col in NUMERIC_RANGES else str(sub_feats.iloc[0][col]))
         for col in FEATURE_COLUMNS
     }
-    outcome = apply_release_decision(
+    release_options: dict[str, Any] = dict(
         root=tmp_path,
         client=client,
         protocol=proto,
@@ -524,10 +590,16 @@ def test_isolated_release_verifier_promote_and_tamper_rejection(
         store=store,
         operation_id="iso-promote-op",
         example_features=example,
-        recompute_stats=True,
         features_path=feat_path,
         labels_path=lbl_path,
         verify_manifest=False,
+    )
+    with pytest.raises(RegistryError, match="trusted protocol SHA-256 anchor"):
+        apply_release_decision(**release_options)
+    assert aliases_for(client) == {ALIAS: str(mv_a.version), CHALLENGER: str(mv_b.version)}
+    outcome = apply_release_decision(
+        **release_options,
+        expected_protocol_sha256=proto.file_sha256,
     )
     assert outcome["action"] == "promoted"
     stages = {str(v.version): v.current_stage for v in versions_for(client)}

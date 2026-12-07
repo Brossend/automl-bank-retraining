@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
@@ -13,6 +14,7 @@ from src.ab_assignment import assign_group
 from src.ab_evaluation import (
     EvaluationError,
     EvaluationProtocol,
+    _check_logged_prediction,
     deterministic_request_id,
     features_map_from_frame,
     load_and_verify_holdout_features,
@@ -22,7 +24,7 @@ from src.ab_evaluation import (
     verify_experiment_against_protocol,
 )
 from src.ab_replay import _validate_predict_response
-from src.ab_store import ABStore
+from src.ab_store import ABStore, PredictionRecord
 from src.config import SCHEMA_VERSION
 from src.download_data import sha256, write_atomic
 from src.integrity import fingerprint
@@ -30,6 +32,67 @@ from src.manage_ab import main as manage_ab_main
 from src.metrics import POSITIVE_CLASS
 from src.registry import MODEL_NAME
 from src.schema import FEATURE_COLUMNS, feature_group_ids
+
+
+@pytest.fixture
+def sqlite_prediction() -> PredictionRecord:
+    return PredictionRecord(
+        experiment_id="evaluation",
+        request_id="request",
+        row_id="row",
+        assignment_unit_id="unit",
+        assignment_bucket=123,
+        assigned_group="A",
+        model_name=MODEL_NAME,
+        model_version="1",
+        model_run_id="source-run",
+        model_sha256="a" * 64,
+        configuration_fingerprint="b" * 64,
+        input_fingerprint="c" * 64,
+        prediction=1,
+        probability_yes=0.75,
+        threshold=0.5,
+        created_at_utc="2026-12-07T00:00:00Z",
+        latency_ms=1.0,
+        status="completed",
+    )
+
+
+@pytest.mark.parametrize(
+    ("field", "tampered"),
+    [
+        ("row_id", "other-row"),
+        ("request_id", "other-request"),
+        ("assignment_unit_id", "other-unit"),
+        ("assignment_bucket", "456"),
+        ("assigned_group", "B"),
+        ("model_name", "other-model"),
+        ("model_version", "2"),
+        ("model_run_id", "other-run"),
+        ("model_sha256", "d" * 64),
+        ("configuration_fingerprint", "d" * 64),
+        ("input_fingerprint", "d" * 64),
+        ("prediction", "0"),
+        ("probability_yes", "0.8"),
+        ("probability_yes", "NaN"),
+        ("probability_yes", "inf"),
+        ("threshold", "0.6"),
+        ("status", "failed"),
+    ],
+)
+def test_journal_rejects_prediction_field_mismatch(
+    sqlite_prediction: PredictionRecord, field: str, tampered: str
+) -> None:
+    exported = {key: str(value) for key, value in asdict(sqlite_prediction).items()}
+    exported[field] = tampered
+    with pytest.raises(EvaluationError, match=f"SQLite prediction mismatch.*{field}"):
+        _check_logged_prediction(exported, sqlite_prediction)
+
+
+def test_journal_accepts_float_round_trip_noise(sqlite_prediction: PredictionRecord) -> None:
+    exported = {key: str(value) for key, value in asdict(sqlite_prediction).items()}
+    exported.update(probability_yes="0.7500000000000001", threshold="0.49999999999999994")
+    _check_logged_prediction(exported, sqlite_prediction)
 
 
 def _base_feature_row(idx: int) -> dict[str, object]:
@@ -240,7 +303,7 @@ def test_holdout_verification_replay_resume_and_one_to_one_join(tmp_path: Path) 
         verify_manifest=False,
     )
     merged, integrity = verify_closed_journal_and_join(
-        store=store,
+        snapshot=store.closed_snapshot(protocol.experiment_id),
         protocol=protocol,
         features_df=features_df,
         labels_df=labels_df,

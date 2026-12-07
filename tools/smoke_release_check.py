@@ -183,13 +183,15 @@ def run_smoke_release_check(*, root: Path, tracking_uri: str) -> dict[str, Any]:
     )
     tamper_binding = build_release_binding(
         cfg,
-        experiment_data_sha256=sha256(tampered_csv.read_bytes()),
+        experiment_data_sha256=protocol.ab_test_features_sha256,
         experiment_config_sha256=sha256((tamper_dir / "experiment_config.json").read_bytes()),
     )
     tamper_rejected = False
     try:
         tamper_verifier.audit(str(decision["decision_id"]), tamper_binding)
-    except RegistryError:
+    except RegistryError as exc:
+        if "joined_evaluation.csv column 'y'" not in str(exc):
+            raise
         tamper_rejected = True
     if not tamper_rejected:
         raise RuntimeError(
@@ -214,6 +216,7 @@ def run_smoke_release_check(*, root: Path, tracking_uri: str) -> dict[str, Any]:
         features_path=feats_path,
         labels_path=labels_path,
         verify_manifest=False,
+        expected_protocol_sha256=protocol.file_sha256,
     )
     if outcome["action"] != "promoted":
         raise RuntimeError(f"Expected promotion outcome, got {outcome}")

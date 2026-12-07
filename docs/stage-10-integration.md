@@ -74,3 +74,23 @@ AutoML-переобучение в PyCaret, MLflow Model Registry, Apache Airflo
 | 8 | `ab/distribution_50_50.png`, `ab/distribution_70_30.png`, `ab/screenshot_predict_model_a.png` и др. | [stage-8-ab-router.md](stage-8-ab-router.md) |
 | 9 | `ab/evaluation/permutation_delta_f1.png`, `bootstrap_delta_f1.png`, `release_decision_summary.png`, `screenshot_*` | [stage-9-ab-evaluation.md](stage-9-ab-evaluation.md) |
 | 10 | `integration/container_airflow_grid.png`, `container_mlflow_registry.png`, `container_flask_stats.png`, `docker_compose_status.png`, `integration_scenarios_summary.png` | [stage-10-integration.md](stage-10-integration.md) |
+
+## 8. Дополнительная техническая приёмка
+
+- При закрытом эксперименте анализ получает конфигурацию, исходные прогнозы и число ошибок
+  в одной транзакции чтения SQLite. Экспорт сверяется с этим снимком по каждой строке.
+  Для `probability_yes` и `threshold` используется абсолютный допуск `1e-12`.
+  Пересчёт статистики использует исходные числовые значения из SQLite.
+- Выпуск требует доступного MLflow Registry, совпадения Run ID, метаданных, сигнатур и SHA-256
+  обеих моделей, базы SQLite из утверждённого протокола и доверенного SHA-256 протокола.
+  Для исторического эксперимента хеш закреплён в коде. Для другого утверждённого протокола
+  значение передаётся через `--expected-protocol-sha256` из независимой записи об утверждении
+  протокола. Офлайн-аудит может воспроизвести статистический вывод, но не разрешает выпуск.
+- Команда `python -m src.manage_ab audit-evaluation --output reports/integration/historical_ab_final_audit.json`
+  сверила 6 785 прогнозов. Итог `inconclusive`, `promote_allowed=false`,
+  permutation p-value `0.3337666233376662`, 95% CI `[-0.027818610889284407; 0.07923279786124338]`.
+  Исторический протокол, база и файлы доказательств сохранили контрольные суммы.
+- GitHub API показывает активный workflow `CI` и разрешённые Actions на уровне репозитория.
+  При ручном запуске от имени владельца API вернул HTTP 422
+  `Actions has been disabled for this user.` Удалённая проверка остаётся непроведённой
+  до восстановления доступа к Actions у владельца.
