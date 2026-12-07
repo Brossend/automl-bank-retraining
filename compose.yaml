@@ -1,0 +1,198 @@
+services:
+  mlflow:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        GIT_SHA: ${GIT_SHA:-nogit}
+    image: ${PROJECT_IMAGE:-automl-bank-retraining:stage10}
+    command: ["/app/docker/entrypoint-mlflow.sh"]
+    environment:
+      MLFLOW_HOST: "0.0.0.0"
+      MLFLOW_PORT_INTERNAL: "5000"
+      MLFLOW_BACKEND_STORE_URI: "sqlite:////var/lib/mlflow/tracking.db"
+      MLFLOW_ARTIFACTS_DESTINATION: "/var/lib/mlflow/artifacts"
+    ports:
+      - "127.0.0.1:${MLFLOW_PORT:-5000}:5000"
+    volumes:
+      - mlflow_data:/var/lib/mlflow
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:5000/health"]
+      interval: 5s
+      timeout: 5s
+      retries: 15
+      start_period: 10s
+    networks:
+      - mlops_net
+    restart: unless-stopped
+
+  airflow-init:
+    image: ${PROJECT_IMAGE:-automl-bank-retraining:stage10}
+    command: ["/app/docker/entrypoint-airflow.sh", "init"]
+    depends_on:
+      mlflow:
+        condition: service_healthy
+    environment:
+      AIRFLOW_HOME: "/opt/airflow"
+      AIRFLOW_BANK_ROOT: "/app"
+      ML_PYTHON: "/opt/venv/ml/bin/python"
+      AIRFLOW_PYTHON: "/opt/venv/airflow/bin/python"
+      MLFLOW_TRACKING_URI: "${MLFLOW_TRACKING_URI:-http://mlflow:5000}"
+      DEMO_MLFLOW_TRACKING_URI: "${DEMO_MLFLOW_TRACKING_URI:-http://127.0.0.1:5001}"
+      AIRFLOW__CORE__EXECUTOR: "SequentialExecutor"
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: "sqlite:////opt/airflow/airflow.db"
+      AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+      AIRFLOW__CORE__DAGS_FOLDER: "/app/dags"
+      AIRFLOW__CORE__PARALLELISM: "1"
+      AIRFLOW__CORE__MAX_ACTIVE_TASKS_PER_DAG: "1"
+      AIRFLOW__CORE__MAX_ACTIVE_RUNS_PER_DAG: "1"
+      AIRFLOW__CORE__DEFAULT_TIMEZONE: "UTC"
+      AIRFLOW__WEBSERVER__WORKERS: "1"
+      AIRFLOW__WEBSERVER__WEB_SERVER_HOST: "0.0.0.0"
+      AIRFLOW__WEBSERVER__WEB_SERVER_PORT: "8080"
+      AIRFLOW__WEBSERVER__BASE_URL: "http://127.0.0.1:${AIRFLOW_PORT:-8080}"
+      AIRFLOW__API__AUTH_BACKENDS: "airflow.api.auth.backend.basic_auth,airflow.api.auth.backend.session"
+      AIRFLOW__SCHEDULER__ENABLE_HEALTH_CHECK: "true"
+      AIRFLOW_ADMIN_USER: "${AIRFLOW_ADMIN_USER:-admin}"
+      AIRFLOW_ADMIN_PASSWORD: "${AIRFLOW_ADMIN_PASSWORD:-}"
+    volumes:
+      - airflow_data:/opt/airflow
+      - project_data:/app/data
+      - project_models:/app/models
+      - project_reports:/app/reports
+      - mlflow_locks:/app/.runtime/mlflow
+    networks:
+      - mlops_net
+
+  airflow-webserver:
+    image: ${PROJECT_IMAGE:-automl-bank-retraining:stage10}
+    command: ["/app/docker/entrypoint-airflow.sh", "webserver"]
+    depends_on:
+      airflow-init:
+        condition: service_completed_successfully
+      mlflow:
+        condition: service_healthy
+    environment:
+      AIRFLOW_HOME: "/opt/airflow"
+      AIRFLOW_BANK_ROOT: "/app"
+      ML_PYTHON: "/opt/venv/ml/bin/python"
+      AIRFLOW_PYTHON: "/opt/venv/airflow/bin/python"
+      MLFLOW_TRACKING_URI: "${MLFLOW_TRACKING_URI:-http://mlflow:5000}"
+      DEMO_MLFLOW_TRACKING_URI: "${DEMO_MLFLOW_TRACKING_URI:-http://127.0.0.1:5001}"
+      AIRFLOW_HOST: "0.0.0.0"
+      AIRFLOW_PORT_INTERNAL: "8080"
+      AIRFLOW_WEBSERVER_WORKERS: "1"
+      AIRFLOW__CORE__EXECUTOR: "SequentialExecutor"
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: "sqlite:////opt/airflow/airflow.db"
+      AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+      AIRFLOW__CORE__DAGS_FOLDER: "/app/dags"
+      AIRFLOW__CORE__PARALLELISM: "1"
+      AIRFLOW__CORE__MAX_ACTIVE_TASKS_PER_DAG: "1"
+      AIRFLOW__CORE__MAX_ACTIVE_RUNS_PER_DAG: "1"
+      AIRFLOW__CORE__DEFAULT_TIMEZONE: "UTC"
+      AIRFLOW__WEBSERVER__WORKERS: "1"
+      AIRFLOW__WEBSERVER__WEB_SERVER_HOST: "0.0.0.0"
+      AIRFLOW__WEBSERVER__WEB_SERVER_PORT: "8080"
+      AIRFLOW__WEBSERVER__BASE_URL: "http://127.0.0.1:${AIRFLOW_PORT:-8080}"
+      AIRFLOW__API__AUTH_BACKENDS: "airflow.api.auth.backend.basic_auth,airflow.api.auth.backend.session"
+      AIRFLOW__SCHEDULER__ENABLE_HEALTH_CHECK: "true"
+    ports:
+      - "127.0.0.1:${AIRFLOW_PORT:-8080}:8080"
+    volumes:
+      - airflow_data:/opt/airflow
+      - project_data:/app/data
+      - project_models:/app/models
+      - project_reports:/app/reports
+      - mlflow_locks:/app/.runtime/mlflow
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 15
+      start_period: 25s
+    networks:
+      - mlops_net
+    restart: unless-stopped
+
+  airflow-scheduler:
+    image: ${PROJECT_IMAGE:-automl-bank-retraining:stage10}
+    command: ["/app/docker/entrypoint-airflow.sh", "scheduler"]
+    depends_on:
+      airflow-init:
+        condition: service_completed_successfully
+      mlflow:
+        condition: service_healthy
+    environment:
+      AIRFLOW_HOME: "/opt/airflow"
+      AIRFLOW_BANK_ROOT: "/app"
+      ML_PYTHON: "/opt/venv/ml/bin/python"
+      AIRFLOW_PYTHON: "/opt/venv/airflow/bin/python"
+      MLFLOW_TRACKING_URI: "${MLFLOW_TRACKING_URI:-http://mlflow:5000}"
+      DEMO_MLFLOW_TRACKING_URI: "${DEMO_MLFLOW_TRACKING_URI:-http://127.0.0.1:5001}"
+      AIRFLOW__CORE__EXECUTOR: "SequentialExecutor"
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: "sqlite:////opt/airflow/airflow.db"
+      AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+      AIRFLOW__CORE__DAGS_FOLDER: "/app/dags"
+      AIRFLOW__CORE__PARALLELISM: "1"
+      AIRFLOW__CORE__MAX_ACTIVE_TASKS_PER_DAG: "1"
+      AIRFLOW__CORE__MAX_ACTIVE_RUNS_PER_DAG: "1"
+      AIRFLOW__CORE__DEFAULT_TIMEZONE: "UTC"
+      AIRFLOW__SCHEDULER__ENABLE_HEALTH_CHECK: "true"
+    volumes:
+      - airflow_data:/opt/airflow
+      - project_data:/app/data
+      - project_models:/app/models
+      - project_reports:/app/reports
+      - mlflow_locks:/app/.runtime/mlflow
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8974/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 15
+      start_period: 25s
+    networks:
+      - mlops_net
+    restart: unless-stopped
+
+  flask-router:
+    image: ${PROJECT_IMAGE:-automl-bank-retraining:stage10}
+    command: ["/app/docker/entrypoint-flask.sh"]
+    depends_on:
+      mlflow:
+        condition: service_healthy
+    environment:
+      MLFLOW_TRACKING_URI: "${MLFLOW_TRACKING_URI:-http://mlflow:5000}"
+      MLFLOW_REGISTRY_URI: "${MLFLOW_TRACKING_URI:-http://mlflow:5000}"
+      AB_HOST: "0.0.0.0"
+      AB_PORT: "8000"
+      AB_DB_PATH: ".runtime/ab/experiments.sqlite3"
+    ports:
+      - "127.0.0.1:${FLASK_PORT:-8000}:8000"
+    volumes:
+      - flask_data:/app/.runtime/ab
+      - project_data:/app/data
+      - project_models:/app/models
+      - project_reports:/app/reports
+      - mlflow_locks:/app/.runtime/mlflow
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8000/health"]
+      interval: 5s
+      timeout: 5s
+      retries: 15
+      start_period: 15s
+    networks:
+      - mlops_net
+    restart: unless-stopped
+
+networks:
+  mlops_net:
+    driver: bridge
+
+volumes:
+  mlflow_data:
+  airflow_data:
+  flask_data:
+  project_data:
+  project_models:
+  project_reports:
+  mlflow_locks:

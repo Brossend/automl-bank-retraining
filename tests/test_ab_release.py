@@ -380,22 +380,134 @@ def test_isolated_release_verifier_promote_and_tamper_rejection(
     decision = analysis["release_decision"]
     assert decision["verdict"] == "promote"
 
-    # Проверка отклонения подменённого журнала до promotion
-    original_log = (evidence_dir / "prediction_log.csv").read_bytes()
-    (evidence_dir / "prediction_log.csv").write_bytes(original_log + b"#tamper\n")
-    tampered_verifier = ArtifactReleaseVerifier(
-        evidence_dir=evidence_dir, protocol_path=proto_path, recompute_stats=True
-    )
+    # Все негативные проверки подмены доказательств (включая пересчёт evidence_manifest)
     from src.ab_config import build_release_binding
 
+    tampered_verifier = ArtifactReleaseVerifier(
+        evidence_dir=evidence_dir,
+        protocol_path=proto_path,
+        root=tmp_path,
+        store=store,
+        client=client,
+        expected_protocol_sha256=proto.file_sha256,
+        features_path=feat_path,
+        labels_path=lbl_path,
+        verify_manifest=False,
+        recompute_stats=True,
+    )
     bad_binding = build_release_binding(
         cfg,
         experiment_data_sha256=proto.ab_test_features_sha256,
         experiment_config_sha256=sha256((evidence_dir / "experiment_config.json").read_bytes()),
     )
+
+    def _update_manifest_hash(name: str, data: bytes) -> None:
+        mf_path = evidence_dir / "evidence_manifest.json"
+        mf_doc = json.loads(mf_path.read_bytes())
+        mf_doc["artifacts_sha256"][name] = sha256(data)
+        write_atomic(mf_path, json.dumps(mf_doc).encode("utf-8"))
+
+    # Запрет recompute_stats=False при promotion
+    disabled_verifier = ArtifactReleaseVerifier(
+        evidence_dir=evidence_dir,
+        protocol_path=proto_path,
+        root=tmp_path,
+        store=store,
+        client=client,
+        expected_protocol_sha256=proto.file_sha256,
+        features_path=feat_path,
+        labels_path=lbl_path,
+        verify_manifest=False,
+        recompute_stats=False,
+    )
+    with pytest.raises(RegistryError):
+        disabled_verifier.verify(decision["decision_id"], bad_binding)
+
+    orig_manifest = (evidence_dir / "evidence_manifest.json").read_bytes()
+    orig_joined = (evidence_dir / "joined_evaluation.csv").read_bytes()
+    orig_log = (evidence_dir / "prediction_log.csv").read_bytes()
+    orig_dec = (evidence_dir / "release_decision.json").read_bytes()
+    orig_cfg = (evidence_dir / "experiment_config.json").read_bytes()
+    orig_proto = proto_path.read_bytes()
+
+    # 1. Изменение фактических меток y в joined_evaluation.csv + пересчёт manifest
+    j_df = pd.read_csv(evidence_dir / "joined_evaluation.csv")
+    j_bad_y = j_df.copy()
+    j_bad_y.loc[0, "y"] = 1 - int(j_bad_y.loc[0, "y"])
+    bad_bytes = j_bad_y.to_csv(index=False, lineterminator="\n").encode("utf-8")
+    write_atomic(evidence_dir / "joined_evaluation.csv", bad_bytes)
+    _update_manifest_hash("joined_evaluation.csv", bad_bytes)
     with pytest.raises(RegistryError):
         tampered_verifier.verify(decision["decision_id"], bad_binding)
-    (evidence_dir / "prediction_log.csv").write_bytes(original_log)
+    write_atomic(evidence_dir / "joined_evaluation.csv", orig_joined)
+    write_atomic(evidence_dir / "evidence_manifest.json", orig_manifest)
+
+    # 2. Изменение probability_yes в joined_evaluation.csv + пересчёт manifest
+    j_bad_p = j_df.copy()
+    j_bad_p.loc[0, "probability_yes"] = 0.123456
+    bad_bytes = j_bad_p.to_csv(index=False, lineterminator="\n").encode("utf-8")
+    write_atomic(evidence_dir / "joined_evaluation.csv", bad_bytes)
+    _update_manifest_hash("joined_evaluation.csv", bad_bytes)
+    with pytest.raises(RegistryError):
+        tampered_verifier.verify(decision["decision_id"], bad_binding)
+    write_atomic(evidence_dir / "joined_evaluation.csv", orig_joined)
+    write_atomic(evidence_dir / "evidence_manifest.json", orig_manifest)
+
+    # 3. Подмена групп A/B в joined_evaluation.csv
+    j_bad_g = j_df.copy()
+    j_bad_g.loc[0, "assigned_group"] = "A" if j_bad_g.loc[0, "assigned_group"] == "B" else "B"
+    bad_bytes = j_bad_g.to_csv(index=False, lineterminator="\n").encode("utf-8")
+    write_atomic(evidence_dir / "joined_evaluation.csv", bad_bytes)
+    _update_manifest_hash("joined_evaluation.csv", bad_bytes)
+    with pytest.raises(RegistryError):
+        tampered_verifier.verify(decision["decision_id"], bad_binding)
+    write_atomic(evidence_dir / "joined_evaluation.csv", orig_joined)
+    write_atomic(evidence_dir / "evidence_manifest.json", orig_manifest)
+
+    # 4. Изменение row_id в joined_evaluation.csv
+    j_bad_id = j_df.copy()
+    j_bad_id.loc[0, "row_id"] = "tampered-row-id"
+    bad_bytes = j_bad_id.to_csv(index=False, lineterminator="\n").encode("utf-8")
+    write_atomic(evidence_dir / "joined_evaluation.csv", bad_bytes)
+    _update_manifest_hash("joined_evaluation.csv", bad_bytes)
+    with pytest.raises(RegistryError):
+        tampered_verifier.verify(decision["decision_id"], bad_binding)
+    write_atomic(evidence_dir / "joined_evaluation.csv", orig_joined)
+    write_atomic(evidence_dir / "evidence_manifest.json", orig_manifest)
+
+    # 5. Подмена исходного протокола относительно доверенного якоря
+    tampered_proto = {**json.loads(orig_proto), "alpha": 0.99}
+    write_atomic(proto_path, json.dumps(tampered_proto).encode("utf-8"))
+    with pytest.raises(RegistryError):
+        tampered_verifier.verify(decision["decision_id"], bad_binding)
+    write_atomic(proto_path, orig_proto)
+
+    # 6. Подмена минимального прироста F1 / порога значимости
+    tampered_proto2 = {**json.loads(orig_proto), "min_observed_f1_improvement": 0.001}
+    write_atomic(proto_path, json.dumps(tampered_proto2).encode("utf-8"))
+    with pytest.raises(RegistryError):
+        tampered_verifier.verify(decision["decision_id"], bad_binding)
+    write_atomic(proto_path, orig_proto)
+
+    # 7. Подмена закрытого журнала prediction_log.csv
+    (evidence_dir / "prediction_log.csv").write_bytes(orig_log + b"#tamper\n")
+    with pytest.raises(RegistryError):
+        tampered_verifier.verify(decision["decision_id"], bad_binding)
+    write_atomic(evidence_dir / "prediction_log.csv", orig_log)
+
+    # 8. Подмена итогового verdict в release_decision.json
+    bad_dec = {**decision, "verdict": "inconclusive", "promote_allowed": False}
+    write_atomic(evidence_dir / "release_decision.json", json.dumps(bad_dec).encode("utf-8"))
+    with pytest.raises(RegistryError):
+        tampered_verifier.verify(decision["decision_id"], bad_binding)
+    write_atomic(evidence_dir / "release_decision.json", orig_dec)
+
+    # 9. Попытка выпуска по demonstration эксперименту
+    bad_cfg = {**json.loads(orig_cfg), "experiment_type": "demonstration"}
+    write_atomic(evidence_dir / "experiment_config.json", json.dumps(bad_cfg).encode("utf-8"))
+    with pytest.raises(RegistryError):
+        tampered_verifier.verify(decision["decision_id"], bad_binding)
+    write_atomic(evidence_dir / "experiment_config.json", orig_cfg)
 
     # Легитимный promote на изолированном tracking_server
     example: dict[str, object] = {
@@ -413,6 +525,9 @@ def test_isolated_release_verifier_promote_and_tamper_rejection(
         operation_id="iso-promote-op",
         example_features=example,
         recompute_stats=True,
+        features_path=feat_path,
+        labels_path=lbl_path,
+        verify_manifest=False,
     )
     assert outcome["action"] == "promoted"
     stages = {str(v.version): v.current_stage for v in versions_for(client)}
@@ -421,6 +536,23 @@ def test_isolated_release_verifier_promote_and_tamper_rejection(
     assert stages[str(mv_a.version)] == ARCHIVED
     assert aliases[ALIAS] == str(mv_b.version)
     assert CHALLENGER not in aliases
+
+    # Проверка безопасного rollback в изолированном Registry обратно на v1
+    from src.registry_lifecycle import RegistryLifecycle
+
+    rb_lifecycle = RegistryLifecycle(tmp_path, client, DATA_FP)
+    rb_journal = rb_lifecycle.rollback(
+        operation_id="iso-rollback-op",
+        current_version=str(mv_b.version),
+        promotion_id="iso-promote-op",
+        reason="Isolated rollback verification check",
+    )
+    assert rb_journal["status"] == "completed"
+    stages_after_rb = {str(v.version): v.current_stage for v in versions_for(client)}
+    aliases_after_rb = aliases_for(client)
+    assert stages_after_rb[str(mv_a.version)] == PRODUCTION
+    assert stages_after_rb[str(mv_b.version)] == ARCHIVED
+    assert aliases_after_rb[ALIAS] == str(mv_a.version)
 
     # После смены топологии прежний не-evaluation эксперимент не использует тихо новые версии -> 503
     old_settings = RouterSettings(

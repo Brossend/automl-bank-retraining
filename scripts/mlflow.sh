@@ -2,10 +2,18 @@
 set -euo pipefail
 
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
-directory="$root/.runtime/mlflow"
+# shellcheck source=scripts/_common.sh
+source "$root/scripts/_common.sh"
+
+directory="${MLFLOW_DIR:-$root/.runtime/mlflow}"
 pid_file="$directory/server.pid"
-tracking=http://127.0.0.1:5000
-python=${MLFLOW_PYTHON:-"$root/.venv-ml/bin/python"}
+host="${MLFLOW_HOST:-127.0.0.1}"
+port="${MLFLOW_PORT:-5000}"
+health_host=$(health_host_for "$host")
+tracking="${MLFLOW_TRACKING_URI:-http://$health_host:$port}"
+backend_store="${MLFLOW_BACKEND_STORE_URI:-sqlite:///tracking.db}"
+artifacts_dest="${MLFLOW_ARTIFACTS_DIR:-./artifacts}"
+python=$(resolve_python_env ml "$root")
 
 server_pid() {
     local pid
@@ -27,16 +35,20 @@ case "${1:-}" in
             echo "MLflow already running at $tracking (PID $pid)"
             exit 0
         fi
-        if [[ -n "$(ss -H -ltn 'sport = :5000')" ]]; then
-            echo 'Port 5000 is in use.' >&2
+        if [[ -n "$(ss -H -ltn "sport = :$port")" ]]; then
+            echo "Port $port is in use." >&2
             exit 1
         fi
-        mkdir -p "$directory/artifacts"
+        if [[ "$artifacts_dest" == ./* ]]; then
+            mkdir -p "$directory/${artifacts_dest#./}"
+        else
+            mkdir -p "$artifacts_dest"
+        fi
         cd "$directory"
         export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1
-        nohup setsid "$python" -m mlflow server --host 127.0.0.1 --port 5000 --workers 1 \
-            --backend-store-uri sqlite:///tracking.db --serve-artifacts \
-            --artifacts-destination ./artifacts >> server.log 2>&1 < /dev/null &
+        nohup setsid "$python" -m mlflow server --host "$host" --port "$port" --workers 1 \
+            --backend-store-uri "$backend_store" --serve-artifacts \
+            --artifacts-destination "$artifacts_dest" >> server.log 2>&1 < /dev/null &
         pid=$!
         printf '%s\n' "$pid" > "$pid_file"
         for (( attempt=0; attempt<60; attempt++ )); do

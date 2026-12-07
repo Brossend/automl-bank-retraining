@@ -269,8 +269,11 @@ def cluster_bootstrap(
     n_bootstrap: int = 10_000,
     confidence_level: float = 0.95,
     seed: int = 42,
+    batch_size: int = 1000,
 ) -> dict[str, Any]:
     """Кластерный percentile bootstrap на уровне feature_group_id для F1_A, F1_B и delta_F1."""
+    if batch_size < 1:
+        raise ValueError("batch_size must be positive")
     clusters = _cluster_aggregates(df)
     part_a = clusters.loc[clusters["assigned_group"] == "A"]
     part_b = clusters.loc[clusters["assigned_group"] == "B"]
@@ -285,11 +288,17 @@ def cluster_bootstrap(
         fn_v = part["fn"].to_numpy(dtype=np.float64)
         n = len(part)
         probs = np.full(n, 1.0 / n, dtype=np.float64)
-        counts = rng.multinomial(n, probs, size=n_bootstrap)
-        tp_s = counts @ tp_v
-        fp_s = counts @ fp_v
-        fn_s = counts @ fn_v
-        return _f1_array(tp_s, fp_s, fn_s)
+        chunks: list[NDArray[np.float64]] = []
+        remaining = n_bootstrap
+        while remaining > 0:
+            step = min(batch_size, remaining)
+            counts = rng.multinomial(n, probs, size=step)
+            tp_s = counts @ tp_v
+            fp_s = counts @ fp_v
+            fn_s = counts @ fn_v
+            chunks.append(_f1_array(tp_s, fp_s, fn_s))
+            remaining -= step
+        return np.concatenate(chunks)
 
     f1_a_boot = _resample_f1(part_a)
     f1_b_boot = _resample_f1(part_b)

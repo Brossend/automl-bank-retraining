@@ -44,6 +44,69 @@ class TransientOrchestrationError(RuntimeError):
     """Инфраструктурная или процессная ошибка, допускающая один повтор."""
 
 
+_TRANSIENT_FAILURE_MARKERS = (
+    "connectionerror",
+    "connection refused",
+    "connection aborted",
+    "connectionreseterror",
+    "remotedisconnected",
+    "timed out",
+    "timeout",
+    "temporarily unavailable",
+    "service unavailable",
+    "http 500",
+    "http 502",
+    "http 503",
+    "http 504",
+    "max retries exceeded",
+    "database is locked",
+    "sqlite3.operationalerror",
+)
+
+_FATAL_FAILURE_MARKERS = (
+    "schemaerror",
+    "configurationerror",
+    "integrityerror",
+    "data_fingerprint",
+    "fingerprint mismatch",
+    "sha256",
+    "checksum",
+    "corrupted",
+    "missing required",
+    "filenotfounderror",
+    "expected_check_id",
+    "baseline_version",
+    "validation_error",
+    "valueerror:",
+    "keyerror:",
+    "already exists",
+    "resource_already_exists",
+    "not eligible",
+    "unsupported",
+)
+
+
+def classify_subprocess_failure(
+    process_name: str,
+    returncode: int,
+    stderr: str,
+    stdout: str,
+    *,
+    default_transient: bool = True,
+) -> FatalOrchestrationError | TransientOrchestrationError:
+    """Разделение детерминированных ошибок конфигурации/целостности и временных сбоев."""
+    detail = stderr.strip() or stdout.strip() or f"exit {returncode}"
+    message = f"{process_name} failed (exit {returncode}): {detail}"
+    lowered = f"{stderr}\n{stdout}".lower()
+    if any(marker in lowered for marker in _FATAL_FAILURE_MARKERS) or returncode == 2:
+        return FatalOrchestrationError(message)
+    if any(marker in lowered for marker in _TRANSIENT_FAILURE_MARKERS):
+        return TransientOrchestrationError(message)
+    if default_transient:
+        return TransientOrchestrationError(message)
+    return FatalOrchestrationError(message)
+
+
 def _parse_last_json_line(stdout: str, context: str) -> dict[str, Any]:
     lines = [line.strip() for line in stdout.splitlines() if line.strip()]
     for line in reversed(lines):
@@ -170,8 +233,13 @@ def _inspect_registry_state(
         ["--project-root", str(root), "--tracking-uri", uri, "list"],
     )
     if list_proc.returncode != 0:
-        detail = list_proc.stderr.strip() or list_proc.stdout.strip()
-        raise TransientOrchestrationError(f"Failed to query MLflow Registry: {detail}")
+        raise classify_subprocess_failure(
+            "manage_registry list",
+            list_proc.returncode,
+            list_proc.stderr,
+            list_proc.stdout,
+            default_transient=True,
+        )
     listed = _parse_last_json_line(list_proc.stdout, "manage_registry list")
     versions: list[dict[str, Any]] = list(listed.get("versions") or [])
     aliases: dict[str, str] = {str(k): str(v) for k, v in (listed.get("aliases") or {}).items()}
@@ -205,8 +273,13 @@ def _inspect_registry_state(
         ],
     )
     if verify_prod.returncode != 0:
-        detail = verify_prod.stderr.strip() or verify_prod.stdout.strip()
-        raise FatalOrchestrationError(f"Production verification failed: {detail}")
+        raise classify_subprocess_failure(
+            "Production verification",
+            verify_prod.returncode,
+            verify_prod.stderr,
+            verify_prod.stdout,
+            default_transient=False,
+        )
     prod_verified = _parse_last_json_line(verify_prod.stdout, "manage_registry verify production")[
         "verified"
     ]
@@ -247,8 +320,13 @@ def _inspect_registry_state(
             ],
         )
         if verify_stg.returncode != 0:
-            detail = verify_stg.stderr.strip() or verify_stg.stdout.strip()
-            raise FatalOrchestrationError(f"Staging verification failed: {detail}")
+            raise classify_subprocess_failure(
+                "Staging verification",
+                verify_stg.returncode,
+                verify_stg.stderr,
+                verify_stg.stdout,
+                default_transient=False,
+            )
         existing_staging = _parse_last_json_line(
             verify_stg.stdout, "manage_registry verify staging"
         )["verified"]
@@ -283,6 +361,49 @@ def _inspect_registry_state(
     return snapshot, existing_staging
 
 
+def _inspect_completed_ab_evaluation(
+    project_root: Path,
+    prod_verified: Mapping[str, Any],
+    existing_staging: Mapping[str, Any] | None,
+) -> dict[str, Any] | None:
+    if existing_staging is None:
+        return None
+    eval_root = project_root / "reports/ab/evaluation"
+    if not eval_root.is_dir():
+        return None
+    prod_ver = str(prod_verified["version"])
+    cand_ver = str(existing_staging["version"])
+    prod_sha = str(prod_verified["model_sha256"])
+    cand_sha = str(existing_staging["model_sha256"])
+    for exp_dir in sorted(eval_root.iterdir()):
+        if not exp_dir.is_dir():
+            continue
+        decision_file = exp_dir / "release_decision.json"
+        if not decision_file.is_file():
+            continue
+        try:
+            decision = read_json_object(decision_file)
+        except (OSError, ValueError, json.JSONDecodeError):
+            continue
+        verdict = str(decision.get("verdict") or "")
+        if (
+            str(decision.get("production_version") or "") == prod_ver
+            and str(decision.get("candidate_version") or "") == cand_ver
+            and str(decision.get("production_sha256") or "") == prod_sha
+            and str(decision.get("candidate_sha256") or "") == cand_sha
+            and verdict in {"inconclusive", "retain_production"}
+            and decision.get("promote_allowed") is False
+        ):
+            return {
+                "experiment_id": str(decision.get("experiment_id") or exp_dir.name),
+                "verdict": verdict,
+                "decision_status": str(decision.get("decision_status") or verdict),
+                "promote_allowed": False,
+                "next_step": "awaiting_operator_decision",
+            }
+    return None
+
+
 def preflight_checks(
     *,
     workspace_root: Path,
@@ -302,6 +423,9 @@ def preflight_checks(
     registry_before, existing_staging = _inspect_registry_state(
         ml_python, target, identifiers.retraining_id, config.data_fingerprint
     )
+    completed_ab = _inspect_completed_ab_evaluation(
+        target.project_root, registry_before["production"], existing_staging
+    )
     run_dir = target.airflow_runs_dir / identifiers.pipeline_run_id
     payload = {
         "started_at": datetime.now(UTC).isoformat(),
@@ -315,6 +439,7 @@ def preflight_checks(
         "versions": versions,
         "data_fingerprint": config.data_fingerprint,
         "registry_before": registry_before,
+        "completed_ab_evaluation": completed_ab,
         "existing_staging": (
             {
                 "version": str(existing_staging["version"]),
@@ -361,9 +486,8 @@ def run_drift_monitoring(
         ],
     )
     if proc.returncode != 0:
-        detail = proc.stderr.strip() or proc.stdout.strip()
-        raise TransientOrchestrationError(
-            f"monitor_drift failed (exit {proc.returncode}): {detail}"
+        raise classify_subprocess_failure(
+            "monitor_drift", proc.returncode, proc.stderr, proc.stdout, default_transient=True
         )
     if not decision_path.is_file():
         raise TransientOrchestrationError("monitor_drift finished without creating decision.json")
@@ -408,6 +532,12 @@ def choose_drift_branch(
     if isinstance(existing_staging, Mapping):
         if existing_staging.get("retraining_id") == preflight.get("retraining_id"):
             return "train_candidate"
+        completed_ab = preflight.get("completed_ab_evaluation")
+        if isinstance(completed_ab, Mapping) and completed_ab.get("verdict") in {
+            "inconclusive",
+            "retain_production",
+        }:
+            return "record_candidate_retained"
         return "record_awaiting_ab"
     return "train_candidate"
 
@@ -452,9 +582,8 @@ def run_candidate_training(
         ],
     )
     if proc.returncode != 0:
-        detail = proc.stderr.strip() or proc.stdout.strip()
-        raise TransientOrchestrationError(
-            f"train_candidate failed (exit {proc.returncode}): {detail}"
+        raise classify_subprocess_failure(
+            "train_candidate", proc.returncode, proc.stderr, proc.stdout, default_transient=True
         )
     cycle_dir = target.project_root / "reports/retraining" / retraining_id
     exec_result = read_json_object(cycle_dir / "execution_result.json")
@@ -528,8 +657,8 @@ def validate_candidate_branch(
         ],
     )
     if proc.returncode != 0:
-        raise FatalOrchestrationError(
-            f"Candidate review failed: {proc.stderr.strip() or proc.stdout.strip()}"
+        raise classify_subprocess_failure(
+            "Candidate review", proc.returncode, proc.stderr, proc.stdout, default_transient=False
         )
     review = _parse_last_json_line(proc.stdout, "manage_registry review-candidate")
     atomic_write_json(run_dir / "validation_review.json", review)
@@ -572,9 +701,12 @@ def run_candidate_registration(
         ],
     )
     if proc.returncode != 0:
-        raise TransientOrchestrationError(
-            f"manage_registry register-candidate failed (exit {proc.returncode}): "
-            f"{proc.stderr.strip() or proc.stdout.strip()}"
+        raise classify_subprocess_failure(
+            "manage_registry register-candidate",
+            proc.returncode,
+            proc.stderr,
+            proc.stdout,
+            default_transient=True,
         )
     result = _parse_last_json_line(proc.stdout, "manage_registry register-candidate")
     operation_id = validate_cli_identifier(str(result.get("operation_id", "")), "operation_id")

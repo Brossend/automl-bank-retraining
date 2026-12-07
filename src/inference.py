@@ -15,7 +15,7 @@ from src.metrics import decisions, probability_yes
 from src.registry import MODEL_NAME, load_registered_pipeline
 from src.schema import prediction_frame
 
-LOCAL_TRACKING_URI = "http://127.0.0.1:5000"
+LOCAL_TRACKING_URI = os.environ.get("MLFLOW_TRACKING_URI", "http://127.0.0.1:5000")
 
 
 class Prediction(TypedDict):

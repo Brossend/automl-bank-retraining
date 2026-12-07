@@ -22,7 +22,9 @@ from orchestration.contracts import (
 )
 from orchestration.tasks import (
     FatalOrchestrationError,
+    TransientOrchestrationError,
     choose_drift_branch,
+    classify_subprocess_failure,
     finalize_run_report,
     run_candidate_registration,
     run_candidate_training,
@@ -403,3 +405,42 @@ def test_build_final_report_rejects_invalid_status() -> None:
             registration=None,
             business_status="unknown_status",
         )
+
+
+def test_drift_branch_handles_completed_inconclusive_ab() -> None:
+    assert (
+        choose_drift_branch(
+            preflight={
+                "retraining_id": "ret-3",
+                "existing_staging": {"version": "2", "retraining_id": "ret-1"},
+                "completed_ab_evaluation": {
+                    "experiment_id": "ab-eval-stage9-50-50",
+                    "verdict": "inconclusive",
+                    "next_step": "awaiting_operator_decision",
+                },
+            },
+            monitoring={"retraining_required": True},
+        )
+        == "record_candidate_retained"
+    )
+
+
+def test_classify_subprocess_failure_distinguishes_fatal_and_transient() -> None:
+    fatal_err = classify_subprocess_failure(
+        "monitor_drift", 1, "SchemaError: Invalid column types", "", default_transient=True
+    )
+    assert isinstance(fatal_err, FatalOrchestrationError)
+
+    transient_err = classify_subprocess_failure(
+        "train_candidate",
+        1,
+        "requests.exceptions.ConnectionError: HTTP 503 Service Unavailable",
+        "",
+        default_transient=False,
+    )
+    assert isinstance(transient_err, TransientOrchestrationError)
+
+    exit2_err = classify_subprocess_failure(
+        "manage_registry", 2, "unrecognized argument", "", default_transient=True
+    )
+    assert isinstance(exit2_err, FatalOrchestrationError)

@@ -29,6 +29,7 @@ from src.ab_evaluation import (
 )
 from src.ab_models import ModelUnavailableError, load_verified_bundle, resolve_current_pair
 from src.ab_release import (
+    ArtifactReleaseVerifier,
     apply_release_decision,
     log_evaluation_to_mlflow,
     run_offline_evaluation_analysis,
@@ -362,6 +363,41 @@ def run_command(args: argparse.Namespace) -> dict[str, Any]:
         write_atomic(evidence_dir / "tracking.json", json_bytes(tracking))
         return {"status": "completed", "registry_outcome": outcome, "tracking": tracking}
 
+    if args.command == "audit-evaluation":
+        root = args.root.resolve()
+        protocol_path = args.protocol or (root / "config/ab_evaluation.json")
+        protocol = load_evaluation_protocol(root, protocol_path)
+        target_db = settings.db_path if args.db_path is not None else protocol.db_path
+        eval_store = ABStore(target_db)
+        evidence_dir = (
+            args.evidence_dir
+            if args.evidence_dir.is_absolute()
+            else (root / args.evidence_dir).resolve()
+        )
+        from src.ab_config import build_release_binding
+        from src.download_data import sha256
+
+        decision = json.loads((evidence_dir / "release_decision.json").read_bytes())
+        binding = build_release_binding(
+            protocol.to_experiment_config(),
+            experiment_data_sha256=protocol.ab_test_features_sha256,
+            experiment_config_sha256=sha256((evidence_dir / "experiment_config.json").read_bytes()),
+        )
+        client = _client(settings) if not args.offline_only else None
+        verifier = ArtifactReleaseVerifier(
+            evidence_dir=evidence_dir,
+            protocol_path=protocol_path,
+            root=root,
+            store=eval_store,
+            client=client,
+            recompute_stats=True,
+        )
+        audit_report = verifier.audit(str(decision["decision_id"]), binding)
+        if args.output:
+            out_path = args.output if args.output.is_absolute() else (root / args.output).resolve()
+            write_atomic(out_path, json_bytes(audit_report))
+        return {"status": "audited", "audit": audit_report}
+
     raise ValueError(f"Unsupported command: {args.command}")
 
 
@@ -448,6 +484,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         type=Path,
         default=Path("reports/figures/ab/evaluation"),
     )
+
+    c_aud = sub.add_parser("audit-evaluation")
+    c_aud.add_argument("--protocol", type=Path, default=None)
+    c_aud.add_argument(
+        "--evidence-dir",
+        type=Path,
+        default=Path("reports/ab/evaluation/ab-eval-stage9-50-50"),
+    )
+    c_aud.add_argument("--offline-only", action="store_true")
+    c_aud.add_argument("--output", type=Path, default=None)
 
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")

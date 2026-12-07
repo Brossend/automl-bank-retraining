@@ -2,29 +2,20 @@
 set -euo pipefail
 
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
-airflow_home="$root/.runtime/airflow"
+# shellcheck source=scripts/_common.sh
+source "$root/scripts/_common.sh"
+
+airflow_home="${AIRFLOW_HOME:-$root/.runtime/airflow}"
 env_file="$airflow_home/airflow.env"
 password_file="$airflow_home/admin_password"
 web_pid_file="$airflow_home/webserver.pid"
 sched_pid_file="$airflow_home/scheduler.pid"
-web_url="http://127.0.0.1:8080"
-
-if [[ -n "${AIRFLOW_PYTHON:-}" ]]; then
-    py="$AIRFLOW_PYTHON"
-elif [[ -x "$root/.venv-airflow/bin/python" ]]; then
-    py="$root/.venv-airflow/bin/python"
-else
-    py="/home/bross/.automl-bank-stage1/airflow/bin/python"
-fi
-
-if [[ -n "${ML_PYTHON:-}" ]]; then
-    ml_py="$ML_PYTHON"
-elif [[ -x "$root/.venv-ml/bin/python" ]]; then
-    ml_py="$root/.venv-ml/bin/python"
-else
-    ml_py="/home/bross/.automl-bank-stage1/ml/bin/python"
-fi
-
+airflow_host="${AIRFLOW_HOST:-127.0.0.1}"
+airflow_port="${AIRFLOW_PORT:-8080}"
+health_host=$(health_host_for "$airflow_host")
+web_url="${AIRFLOW_WEB_BASE_URL:-http://$health_host:$airflow_port}"
+py=$(resolve_python_env airflow "$root")
+ml_py=$(resolve_python_env ml "$root")
 airflow_bin="$(dirname "$py")/airflow"
 
 ensure_secrets() {
@@ -63,8 +54,8 @@ export_env() {
     export AIRFLOW__CORE__MAX_ACTIVE_RUNS_PER_DAG="1"
     export AIRFLOW__CORE__DEFAULT_TIMEZONE="UTC"
     export AIRFLOW__WEBSERVER__WORKERS="1"
-    export AIRFLOW__WEBSERVER__WEB_SERVER_HOST="127.0.0.1"
-    export AIRFLOW__WEBSERVER__WEB_SERVER_PORT="8080"
+    export AIRFLOW__WEBSERVER__WEB_SERVER_HOST="$airflow_host"
+    export AIRFLOW__WEBSERVER__WEB_SERVER_PORT="$airflow_port"
     export AIRFLOW__WEBSERVER__BASE_URL="$web_url"
     export AIRFLOW__SCHEDULER__ENABLE_HEALTH_CHECK="true"
     export OPENBLAS_NUM_THREADS="1"
@@ -119,11 +110,11 @@ case "${1:-}" in
         cd "$airflow_home"
 
         if ! pid_alive "$web_pid_file" "webserver" > /dev/null; then
-            if [[ -n "$(ss -H -ltn 'sport = :8080')" ]]; then
-                echo "Port 8080 is already in use by another process." >&2
+            if [[ -n "$(ss -H -ltn "sport = :$airflow_port")" ]]; then
+                echo "Port $airflow_port is already in use by another process." >&2
                 exit 1
             fi
-            nohup setsid "$airflow_bin" webserver --hostname 127.0.0.1 --port 8080 --workers 1 \
+            nohup setsid "$airflow_bin" webserver --hostname "$airflow_host" --port "$airflow_port" --workers 1 \
                 >> "$airflow_home/logs/webserver.stdout.log" 2>&1 < /dev/null &
             printf '%s\n' "$!" > "$web_pid_file"
         fi

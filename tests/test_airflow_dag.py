@@ -51,6 +51,7 @@ def test_dag_structure_schedule_params_and_acyclic() -> None:
         "evaluate_drift_branch",
         "record_no_drift",
         "record_awaiting_ab",
+        "record_candidate_retained",
         "train_candidate",
         "validate_candidate",
         "record_candidate_rejected",
@@ -66,6 +67,7 @@ def test_dag_structure_schedule_params_and_acyclic() -> None:
     assert dag.get_task("evaluate_drift_branch").downstream_task_ids == {
         "record_no_drift",
         "record_awaiting_ab",
+        "record_candidate_retained",
         "train_candidate",
     }
     assert dag.get_task("train_candidate").downstream_task_ids == {"validate_candidate"}
@@ -76,6 +78,7 @@ def test_dag_structure_schedule_params_and_acyclic() -> None:
     assert dag.get_task("finalize_report").upstream_task_ids == {
         "record_no_drift",
         "record_awaiting_ab",
+        "record_candidate_retained",
         "register_candidate",
         "record_candidate_rejected",
     }

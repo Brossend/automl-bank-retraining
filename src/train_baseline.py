@@ -47,12 +47,24 @@ EXPERIMENT = "bank-marketing-baseline"
 LIBRARIES = ("scikit-learn", "pandas", "numpy", "scipy", "joblib", "mlflow", "Flask")
 
 
+def _resolve_git_sha(root: Path) -> str:
+    env_sha = os.environ.get("GIT_SHA", "").strip()
+    if env_sha:
+        return env_sha
+    try:
+        return subprocess.check_output(
+            ["git", "rev-parse", "HEAD"], cwd=root, stderr=subprocess.DEVNULL, text=True
+        ).strip()
+    except (subprocess.SubprocessError, OSError):
+        return "nogit"
+
+
 def provenance(root: Path, data: BaselineData, config: dict[str, Any]) -> dict[str, Any]:
     hashes = {
         path.relative_to(root).as_posix(): sha256(path.read_bytes())
         for path in sorted([*root.joinpath("src").glob("*.py"), root / CONFIG_PATH])
     }
-    sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
+    sha = _resolve_git_sha(root)
     baseline_fingerprint = fingerprint(
         {"data": data.manifest.fingerprint, "config": config, "preprocessing": PREPROCESSING}
     )

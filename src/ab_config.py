@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -110,20 +111,24 @@ def load_router_settings(root: Path, config_path: Path | None = None) -> RouterS
         raw = json.loads(path.read_bytes())
         if not isinstance(raw, dict):
             raise TypeError("config/ab_router.json must be a JSON object")
-        tracking_uri = str(raw["tracking_uri"]).rstrip("/")
+        tracking_raw = os.environ.get("MLFLOW_TRACKING_URI") or str(raw["tracking_uri"])
+        tracking_uri = tracking_raw.rstrip("/")
         parsed = urlparse(tracking_uri)
         if parsed.scheme not in {"http", "https"} or not parsed.netloc:
             raise ABConfigError(f"Invalid tracking_uri: {tracking_uri!r}")
-        port = int(raw["port"])
+        port_raw = os.environ.get("AB_PORT") or raw["port"]
+        port = int(port_raw)
         if not 1 <= port <= 65535:
             raise ABConfigError(f"Invalid port: {port}")
         max_bytes = int(raw["max_content_length_bytes"])
         if max_bytes <= 1024:
             raise ABConfigError("max_content_length_bytes must exceed 1024")
+        host = os.environ.get("AB_HOST") or str(raw["host"])
+        db_raw = os.environ.get("AB_DB_PATH") or str(raw["db_path"])
         return RouterSettings(
-            host=str(raw["host"]),
+            host=host,
             port=port,
-            db_path=_resolve_under_root(resolved_root, str(raw["db_path"])),
+            db_path=_resolve_under_root(resolved_root, db_raw),
             tracking_uri=tracking_uri,
             model_name=str(raw["model_name"]),
             data_fingerprint=_validate_hex(

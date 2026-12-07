@@ -47,8 +47,9 @@ MLflow Model Registry (`Staging`, алиас `challenger`).
 - **Ручной запуск:** позволяет выбрать `scenario` (`no_drift` или `contact_drift`) и
   `target` (`workspace` на MLflow `:5000` или изолированное демо-окружение `demo` на `:5001`).
 - **Политика Staging:** если валидный кандидат уже ожидает A/B-теста от предыдущего цикла,
-  новое обучение не запускается (`awaiting_ab`), действующий `champion` и `challenger` не
-  изменяются.
+  новое обучение не запускается (`awaiting_ab`), а при завершении A/B-теста со статусом
+  `inconclusive` или `retain_production` цикл фиксирует статус `candidate_retained` /
+  `awaiting_operator_decision` без архивирования Staging-модели и без запуска нового обучения.
 - **Граница этапов:** promotion в `Production`, Flask A/B Router и статистический A/B-анализ
   на данном этапе не выполняются.
 """
@@ -131,6 +132,26 @@ def _op_record_awaiting_ab(**context: Any) -> dict[str, Any]:
     }
 
 
+def _op_record_candidate_retained(**context: Any) -> dict[str, Any]:
+    preflight = context["ti"].xcom_pull(task_ids="preflight_checks")
+    staging = preflight.get("existing_staging") or {}
+    completed_ab = preflight.get("completed_ab_evaluation") or {}
+    verdict = str(completed_ab.get("verdict") or "inconclusive")
+    reason = (
+        "ab_evaluation_inconclusive_candidate_retained"
+        if verdict == "inconclusive"
+        else "ab_evaluation_retained_production_candidate_kept"
+    )
+    return {
+        "business_status": "candidate_retained",
+        "waiting_candidate_version": staging.get("version"),
+        "experiment_id": completed_ab.get("experiment_id"),
+        "verdict": verdict,
+        "next_step": completed_ab.get("next_step", "awaiting_operator_decision"),
+        "reason": reason,
+    }
+
+
 def _op_train_candidate(**context: Any) -> dict[str, Any]:
     ti = context["ti"]
     preflight = ti.xcom_pull(task_ids="preflight_checks")
@@ -200,6 +221,10 @@ def _op_finalize_report(**context: Any) -> dict[str, Any]:
     elif task_states.get("record_awaiting_ab") == "success":
         outcome = ti.xcom_pull(task_ids="record_awaiting_ab") or {}
         business_status = "awaiting_ab"
+        reason = outcome.get("reason")
+    elif task_states.get("record_candidate_retained") == "success":
+        outcome = ti.xcom_pull(task_ids="record_candidate_retained") or {}
+        business_status = "candidate_retained"
         reason = outcome.get("reason")
     elif task_states.get("record_candidate_rejected") == "success":
         outcome = ti.xcom_pull(task_ids="record_candidate_rejected") or {}
@@ -304,6 +329,9 @@ with DAG(
     t_awaiting_ab = PythonOperator(
         task_id="record_awaiting_ab", python_callable=_op_record_awaiting_ab
     )
+    t_candidate_retained = PythonOperator(
+        task_id="record_candidate_retained", python_callable=_op_record_candidate_retained
+    )
     t_train = PythonOperator(task_id="train_candidate", python_callable=_op_train_candidate)
     t_validate = BranchPythonOperator(
         task_id="validate_candidate", python_callable=_op_validate_candidate
@@ -321,6 +349,6 @@ with DAG(
     )
 
     t_preflight >> t_monitor >> t_drift_branch
-    t_drift_branch >> [t_no_drift, t_awaiting_ab, t_train]
+    t_drift_branch >> [t_no_drift, t_awaiting_ab, t_candidate_retained, t_train]
     t_train >> t_validate >> [t_register, t_rejected]
-    [t_no_drift, t_awaiting_ab, t_register, t_rejected] >> t_finalize
+    [t_no_drift, t_awaiting_ab, t_candidate_retained, t_register, t_rejected] >> t_finalize

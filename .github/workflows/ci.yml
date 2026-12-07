@@ -1,0 +1,183 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  quality:
+    name: Code Quality & Portability
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv and Python 3.11.18
+        uses: astral-sh/setup-uv@v5
+        with:
+          version: "0.6.14"
+          enable-cache: true
+
+      - name: Install ML environment (locked with hashes)
+        run: |
+          uv python install 3.11.18
+          uv venv .venv-ml --python 3.11.18
+          uv pip install --python .venv-ml/bin/python --require-hashes -r config/requirements-ml.lock.txt
+          uv pip check --python .venv-ml/bin/python
+
+      - name: Lint, format check, mypy, shell syntax, portability
+        run: |
+          bash -n scripts/*.sh docker/*.sh
+          .venv-ml/bin/python -m ruff format --check .
+          .venv-ml/bin/python -m ruff check .
+          .venv-ml/bin/python -m mypy
+          .venv-ml/bin/python -m pytest -q tests/test_config_portability.py
+
+  ml-tests:
+    name: ML & A/B Unit/Integration Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv and Python 3.11.18
+        uses: astral-sh/setup-uv@v5
+        with:
+          version: "0.6.14"
+          enable-cache: true
+
+      - name: Install ML environment (locked with hashes)
+        run: |
+          uv python install 3.11.18
+          uv venv .venv-ml --python 3.11.18
+          uv pip install --python .venv-ml/bin/python --require-hashes -r config/requirements-ml.lock.txt
+          uv pip check --python .venv-ml/bin/python
+
+      - name: Run ML test suite
+        env:
+          OPENBLAS_NUM_THREADS: "1"
+          OMP_NUM_THREADS: "1"
+          MKL_NUM_THREADS: "1"
+          MPLBACKEND: "Agg"
+        run: |
+          .venv-ml/bin/python -m pytest -q --ignore=tests/test_airflow_dag.py --ignore=tests/test_airflow_integration.py
+
+  airflow-tests:
+    name: Airflow DAG & Orchestration Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv and Python 3.11.18
+        uses: astral-sh/setup-uv@v5
+        with:
+          version: "0.6.14"
+          enable-cache: true
+
+      - name: Install Airflow environment (constrained)
+        run: |
+          uv python install 3.11.18
+          uv venv .venv-airflow --python 3.11.18
+          uv pip install --python .venv-airflow/bin/python -c config/airflow-constraints-3.11.txt -r config/requirements-airflow.txt
+          uv pip install --python .venv-airflow/bin/python pytest==8.4.2
+          uv pip check --python .venv-airflow/bin/python
+
+      - name: Run Airflow test suite
+        env:
+          OPENBLAS_NUM_THREADS: "1"
+          OMP_NUM_THREADS: "1"
+          MKL_NUM_THREADS: "1"
+          MPLBACKEND: "Agg"
+        run: |
+          .venv-airflow/bin/python -m pytest -q tests/test_airflow_dag.py tests/test_airflow_integration.py
+
+  docker-build:
+    name: Docker Build & Env Isolation
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate Compose config
+        run: docker compose config --quiet
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build Docker image with GHA cache
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: false
+          load: true
+          tags: automl-bank-retraining:ci
+          build-args: GIT_SHA=${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Verify image Python 3.11.18 and separate venvs
+        run: |
+          docker run --rm automl-bank-retraining:ci /opt/venv/ml/bin/python -c "import platform, mlflow, pycaret, flask; assert platform.python_version() == '3.11.18'; print('ML_OK')"
+          docker run --rm automl-bank-retraining:ci /opt/venv/airflow/bin/python -c "import platform, airflow; assert platform.python_version() == '3.11.18'; print('AIRFLOW_OK')"
+
+  integration-smoke:
+    name: Docker Compose Smoke Integration
+    runs-on: ubuntu-latest
+    needs: [quality, ml-tests, airflow-tests, docker-build]
+    timeout-minutes: 20
+    env:
+      COMPOSE_PROJECT_NAME: ci-smoke
+      MLFLOW_PORT: "15000"
+      FLASK_PORT: "18000"
+      AIRFLOW_PORT: "18080"
+      PROJECT_IMAGE: automl-bank-retraining:ci
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Load Docker image from cache
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: false
+          load: true
+          tags: automl-bank-retraining:ci
+          build-args: GIT_SHA=${{ github.sha }}
+          cache-from: type=gha
+
+      - name: Start Compose stack and verify healthchecks
+        run: |
+          docker compose -p "$COMPOSE_PROJECT_NAME" up -d --wait
+          curl -fsS "http://127.0.0.1:${MLFLOW_PORT}/health"
+          curl -fsS "http://127.0.0.1:${FLASK_PORT}/health"
+          curl -fsS "http://127.0.0.1:${AIRFLOW_PORT}/health"
+
+      - name: Verify unit tests inside container and restart persistence
+        run: |
+          docker compose -p "$COMPOSE_PROJECT_NAME" exec -T flask-router /opt/venv/ml/bin/python -m pytest -q tests/test_config_portability.py tests/test_ab_statistics.py tests/test_ab_release.py
+          docker compose -p "$COMPOSE_PROJECT_NAME" down
+          docker compose -p "$COMPOSE_PROJECT_NAME" up -d --wait
+          curl -fsS "http://127.0.0.1:${MLFLOW_PORT}/health"
+          curl -fsS "http://127.0.0.1:${FLASK_PORT}/health"
+          curl -fsS "http://127.0.0.1:${AIRFLOW_PORT}/health"
+
+      - name: Tear down CI Compose stack and volumes
+        if: always()
+        run: docker compose -p "$COMPOSE_PROJECT_NAME" down -v --remove-orphans || true

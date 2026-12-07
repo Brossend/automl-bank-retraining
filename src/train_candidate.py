@@ -60,7 +60,14 @@ COMBINED = {"rows": 21082, "no": 18737, "yes": 2345}
 
 
 def git_provenance(root: Path) -> dict[str, str]:
-    sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
+    sha = os.environ.get("GIT_SHA", "").strip()
+    if not sha:
+        try:
+            sha = subprocess.check_output(
+                ["git", "rev-parse", "HEAD"], cwd=root, stderr=subprocess.DEVNULL, text=True
+            ).strip()
+        except (subprocess.SubprocessError, OSError):
+            sha = "nogit"
     hashes = {path.name: sha256(path.read_bytes()) for path in sorted((root / "src").glob("*.py"))}
     return {"git_sha": sha, "code_fingerprint": fingerprint(hashes)}
 

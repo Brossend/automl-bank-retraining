@@ -81,11 +81,19 @@ def load_airflow_config(workspace_root: Path) -> AirflowConfig:
         for name, item in targets_raw.items():
             if not re.fullmatch(r"[A-Za-z0-9_-]{1,40}", str(name)):
                 raise ConfigurationError(f"Invalid target name: {name}")
-            targets[str(name)] = TargetEnvironment(
-                name=str(name),
+            target_name = str(name)
+            tracking_raw = str(item["tracking_uri"])
+            runs_raw = str(item["airflow_runs_dir"])
+            if target_name == "workspace":
+                tracking_raw = os.environ.get("MLFLOW_TRACKING_URI") or tracking_raw
+                runs_raw = os.environ.get("AIRFLOW_RUNS_DIR") or runs_raw
+            elif target_name == "demo":
+                tracking_raw = os.environ.get("DEMO_MLFLOW_TRACKING_URI") or tracking_raw
+            targets[target_name] = TargetEnvironment(
+                name=target_name,
                 project_root=_resolve_under_workspace(workspace, str(item["project_root"])),
-                tracking_uri=_validate_http_uri(str(item["tracking_uri"])),
-                airflow_runs_dir=_resolve_under_workspace(workspace, str(item["airflow_runs_dir"])),
+                tracking_uri=_validate_http_uri(tracking_raw),
+                airflow_runs_dir=_resolve_under_workspace(workspace, runs_raw),
             )
         if "workspace" not in targets or "demo" not in targets:
             raise ConfigurationError("Both 'workspace' and 'demo' targets must be configured")
@@ -136,12 +144,15 @@ def resolve_ml_python(workspace_root: Path) -> Path:
     candidates.extend(
         [
             workspace_root / ".venv-ml/bin/python",
-            Path("/home/bross/.automl-bank-stage1/ml/bin/python"),
+            workspace_root / ".venv/bin/python",
+            Path("/opt/venv/ml/bin/python"),
+            Path.home() / ".automl-bank-stage1/ml/bin/python",
         ]
     )
     for candidate in candidates:
         if candidate.is_file() and os.access(candidate, os.X_OK):
             return candidate
     raise ConfigurationError(
-        "Executable ML Python interpreter not found (checked ML_PYTHON, .venv-ml, stage1 ML env)"
+        "Executable ML Python interpreter not found (checked ML_PYTHON, MLFLOW_PYTHON, "
+        ".venv-ml, .venv, /opt/venv/ml, ~/.automl-bank-stage1/ml)"
     )

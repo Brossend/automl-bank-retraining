@@ -21,6 +21,7 @@ SHA256_PATTERN = re.compile(r"[0-9a-f]{64}")
 BUSINESS_STATUSES = (
     "no_drift",
     "awaiting_ab",
+    "candidate_retained",
     "candidate_rejected",
     "candidate_registered",
     "failed",

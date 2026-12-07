@@ -368,3 +368,43 @@ def test_airflow_dag_runs_all_business_branches_and_failure(
     dr6 = dag.test(execution_date=exec_dt6, run_conf={"scenario": "contact_drift"})
     assert dr6.state == "success"
     assert calls == {"train": 1, "register": 1}
+
+    # 7. contact_drift after completed inconclusive Stage 9 A/B -> candidate_retained
+    from orchestration.contracts import atomic_write_json
+
+    atomic_write_json(
+        workspace / "reports/ab/evaluation/ab-eval-stage9-50-50/release_decision.json",
+        {
+            "experiment_id": "ab-eval-stage9-50-50",
+            "production_version": "1",
+            "candidate_version": "2",
+            "production_sha256": "a" * 64,
+            "candidate_sha256": "b" * 64,
+            "verdict": "inconclusive",
+            "decision_status": "candidate_retained_awaiting_operator_decision",
+            "promote_allowed": False,
+        },
+    )
+    calls = _patch_ml_environment(
+        monkeypatch,
+        workspace,
+        existing_staging={
+            "version": "2",
+            "stage": "Staging",
+            "status": "READY",
+            "run_id": "cand_run",
+            "tags": {"retraining_id": "stage5-main"},
+        },
+    )
+    dr7 = dag.test(
+        execution_date=datetime(2026, 12, 13, 3, 0, tzinfo=UTC),
+        run_conf={"scenario": "contact_drift"},
+    )
+    assert dr7.state == "success"
+    assert calls == {"train": 0, "register": 0}
+    ids7 = derive_run_identifiers(dag.dag_id, dr7.run_id)
+    report7 = json.loads(
+        (workspace / "reports/airflow/runs" / ids7.pipeline_run_id / "report.json").read_bytes()
+    )
+    assert report7["business_status"] == "candidate_retained"
+    assert report7["reason"] == "ab_evaluation_inconclusive_candidate_retained"

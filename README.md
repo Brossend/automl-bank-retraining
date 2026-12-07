@@ -17,6 +17,33 @@ MLflow хранит эксперименты и версии, а Flask обсл�
 [Оркестрация переобучения в Apache Airflow](docs/stage-7-airflow.md).
 [Flask REST API для A/B-маршрутизации моделей](docs/stage-8-ab-router.md).
 [Независимый A/B-тест и решение о выпуске кандидата](docs/stage-9-ab-evaluation.md).
+[Контейнерное развёртывание, интеграционное тестирование и CI/CD](docs/stage-10-integration.md).
+
+## Контейнерное развёртывание (Docker Compose, Этап 10)
+
+Быстрый запуск полного стека (`mlflow`, `airflow-init`, `airflow-webserver`, `airflow-scheduler`,
+`flask-router`) из корня репозитория:
+
+```bash
+cp .env.example .env
+docker compose build
+docker compose up -d --wait
+docker compose exec airflow-scheduler bash /app/scripts/bootstrap.sh
+```
+
+Доступные сервисы (порты задаются через `.env`, по умолчанию):
+- MLflow Model Registry & Tracking: `http://127.0.0.1:5000`
+- Flask A/B Router: `http://127.0.0.1:8000` (`GET /health`, `GET /ready`, `POST /predict`)
+- Apache Airflow Web UI: `http://127.0.0.1:8080`
+
+Для изолированного сквозного прогона всех 8 интеграционных сценариев:
+
+```bash
+bash scripts/docker-smoke.sh
+```
+
+Подробности архитектуры контейнеров, аудит безопасности и CI/CD описаны в
+[docs/stage-10-integration.md](docs/stage-10-integration.md).
 
 ## Независимый A/B-тест и оценка выпуска (Этап 9)
 
@@ -26,12 +53,13 @@ MLflow хранит эксперименты и версии, а Flask обсл�
 закрытому журналу или воспроизведения полной цепочки на изолированной БД `.runtime/ab/evaluation.sqlite3`:
 
 ```bash
-/home/bross/.automl-bank-stage1/ml/bin/python -m src.manage_ab create-evaluation
-/home/bross/.automl-bank-stage1/ml/bin/python -m src.manage_ab --db-path .runtime/ab/evaluation.sqlite3 activate --experiment-id ab-eval-stage9-50-50
+.venv-ml/bin/python -m src.manage_ab create-evaluation
+.venv-ml/bin/python -m src.manage_ab --db-path .runtime/ab/evaluation.sqlite3 activate --experiment-id ab-eval-stage9-50-50
 AB_DB_PATH=.runtime/ab/evaluation.sqlite3 bash scripts/flask.sh start
-/home/bross/.automl-bank-stage1/ml/bin/python -m src.manage_ab run-evaluation-replay --workers 4
-/home/bross/.automl-bank-stage1/ml/bin/python -m src.manage_ab analyze-evaluation --close-if-complete
-/home/bross/.automl-bank-stage1/ml/bin/python -m src.manage_ab apply-evaluation-release
+.venv-ml/bin/python -m src.manage_ab run-evaluation-replay --workers 4
+.venv-ml/bin/python -m src.manage_ab analyze-evaluation --close-if-complete
+.venv-ml/bin/python -m src.manage_ab apply-evaluation-release
+.venv-ml/bin/python -m src.manage_ab audit-evaluation
 ```
 
 По результатам независимого replay (`6 785` запросов) наблюдался прирост F1 `+0.0254`
@@ -49,8 +77,8 @@ export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 MPLBACKEND=Agg
 bash scripts/flask.sh start
 bash scripts/flask.sh status
 
-/home/bross/.automl-bank-stage1/ml/bin/python -m src.manage_ab create-demo --experiment-id demo-50-50 --weight-a 50 --weight-b 50
-/home/bross/.automl-bank-stage1/ml/bin/python -m src.manage_ab activate --experiment-id demo-50-50
+.venv-ml/bin/python -m src.manage_ab create-demo --experiment-id demo-50-50 --weight-a 50 --weight-b 50
+.venv-ml/bin/python -m src.manage_ab activate --experiment-id demo-50-50
 curl -s http://127.0.0.1:8000/ready
 curl -s http://127.0.0.1:8000/experiments/demo-50-50/stats
 ```
@@ -59,7 +87,7 @@ curl -s http://127.0.0.1:8000/experiments/demo-50-50/stats
 ошибок валидации, перезапуска Flask, экспорта журналов, логирования в MLflow и графиков):
 
 ```bash
-/home/bross/.automl-bank-stage1/ml/bin/python -m tools.demo_ab_traffic
+.venv-ml/bin/python -m tools.demo_ab_traffic
 ```
 
 Сервис использует зафиксированные числовые версии из Model Registry (`v1` Production и
@@ -83,8 +111,8 @@ bash scripts/airflow.sh status
 Для запуска демонстрационного контура на порту `5001`:
 
 ```bash
-/home/bross/.automl-bank-stage1/ml/bin/python -m orchestration.demo init
-/home/bross/.automl-bank-stage1/ml/bin/python -m orchestration.demo status
+.venv-ml/bin/python -m orchestration.demo init
+.venv-ml/bin/python -m orchestration.demo status
 ```
 
 Проверка DAG, задач и ручной запуск через Airflow CLI (с переменными окружения из `scripts/airflow.sh`):
