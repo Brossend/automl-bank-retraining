@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+import json
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Event
 from typing import Any
 
+import pytest
 from flask.testing import FlaskClient
 from lightgbm import LGBMClassifier
 
 from src.ab_api import create_app
-from src.ab_assignment import assign_group
+from src.ab_assignment import assign_group, compute_bucket
 from src.ab_config import ExperimentConfig, RouterSettings, build_experiment_config
 from src.ab_models import LoadedModel, ModelBundle, ModelUnavailableError, RouterModelCache
 from src.ab_service import ABRouterService
@@ -17,6 +21,8 @@ from src.ab_store import ABStore
 from src.baseline import build_pipeline, feature_frame
 from src.config import SCHEMA_VERSION
 from src.data import prepare_records
+from src.inference import predict
+from src.manage_ab import main as manage_ab
 from src.metrics import POSITIVE_CLASS
 from src.registry import MODEL_NAME
 from src.schema import FEATURE_COLUMNS, read_raw_csv
@@ -172,6 +178,140 @@ def _find_unit_for_group(config: ExperimentConfig, target_group: str) -> str:
         if assign_group(config, unit).group == target_group:
             return unit
     raise AssertionError(f"Could not find unit for group {target_group}")
+
+
+def test_api_traffic_changes_keep_assignments_and_export_inputs(
+    tmp_path: Path, raw_csv: bytes, capsys: pytest.CaptureFixture[str]
+) -> None:
+    settings = _test_settings(tmp_path)
+    cfg = _demo_config()
+    store = ABStore(settings.db_path)
+    store.create_experiment(cfg)
+    store.set_status(cfg.experiment_id, "active")
+    cache = _CountingCache(_build_bundle(cfg, raw_csv))
+    client = create_app(
+        settings=settings, service=ABRouterService(settings, store, cache)
+    ).test_client()
+    admin = ["--root", str(Path(__file__).resolve().parents[1]), "--db-path", str(settings.db_path)]
+    exp = ["--experiment-id", cfg.experiment_id]
+    expected_groups = ["B", "A", "A", "B", "B", "A"]
+    weights = [(50, 50), (70, 30), (90, 10), (50, 50), (0, 100), (100, 0)]
+
+    def unit_between(low: int, high: int, prefix: str) -> str:
+        return next(
+            f"{prefix}-{i}"
+            for i in range(1000)
+            if low <= compute_bucket(cfg.experiment_id, cfg.assignment_seed, f"{prefix}-{i}") < high
+        )
+
+    first_unit = unit_between(5000, 7000, "first")
+    features = _valid_features()
+
+    def post(request_id: str, unit: str) -> dict[str, Any]:
+        response = client.post(
+            "/predict",
+            json={
+                "experiment_id": cfg.experiment_id,
+                "request_id": request_id,
+                "assignment_unit_id": unit,
+                "features": features,
+            },
+        )
+        assert response.status_code == 200
+        body: dict[str, Any] = response.get_json()
+        return body
+
+    baseline = post("initial", first_unit)
+    assert baseline["group"] == "B"
+    for version, ((a, b), group) in enumerate(zip(weights, expected_groups, strict=True), 1):
+        code = manage_ab([*admin, "set-traffic", *exp, "--weight-a", str(a), "--weight-b", str(b)])
+        assert code == 0
+        result = json.loads(capsys.readouterr().out)
+        assert result["status"] == ("reused" if version == 1 else "updated")
+        assert result["experiment"]["config_version"] == version
+        low, high = (7500, 9000) if a == 90 else (5000, 7000)
+        assert post(f"new-{version}", unit_between(low, high, str(version)))["group"] == group
+        assert post(f"sticky-{version}", first_unit)["group"] == "B"
+        assert post("initial", first_unit) == baseline
+
+    assert manage_ab([*admin, "traffic-history", *exp]) == 0
+    history = json.loads(capsys.readouterr().out)["history"]
+    assert [
+        (row["config"]["traffic_weight_a"], row["config"]["traffic_weight_b"]) for row in history
+    ] == weights
+    assert all(row["effective_at_utc"] for row in history)
+    restarted = ABStore(settings.db_path)
+    assert restarted.traffic_history(cfg.experiment_id) == history
+    assert (
+        restarted.routing_assignment(
+            restarted.get_experiment(cfg.experiment_id).config, first_unit
+        ).group
+        == "B"
+    )
+    assert restarted.get_experiment(cfg.experiment_id).config.traffic_weight_a == 100
+
+    output = tmp_path / "inputs.jsonl"
+    assert manage_ab([*admin, "export-inputs", *exp, "--output", str(output)]) == 0
+    rows = {row["request_id"]: row for row in map(json.loads, output.read_text().splitlines())}
+    assert len(rows) == 13
+    assert all(
+        row["features"] == features and row["schema_version"] == SCHEMA_VERSION
+        for row in rows.values()
+    )
+    last = rows["sticky-6"]
+    assert last["model_version"] == "2" and last["assigned_group"] == "B"
+    assert last["assignment_configuration_fingerprint"] == baseline["config_fingerprint"]
+    assert last["configuration_fingerprint"] == history[-1]["config"]["config_fingerprint"]
+    assert last["created_at_utc"]
+
+
+def test_api_retries_inflight_prediction_when_admin_changes_weights(
+    tmp_path: Path, raw_csv: bytes, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings = _test_settings(tmp_path)
+    cfg = _demo_config()
+    store = ABStore(settings.db_path)
+    store.create_experiment(cfg)
+    store.set_status(cfg.experiment_id, "active")
+    bundle = _build_bundle(cfg, raw_csv)
+    app = create_app(
+        settings=settings, service=ABRouterService(settings, store, _CountingCache(bundle))
+    )
+    started, updated = Event(), Event()
+    models: list[object] = []
+
+    def paused_predict(model: Any, features: dict[str, object], threshold: float) -> Any:
+        models.append(model)
+        if len(models) == 1:
+            started.set()
+            assert updated.wait(timeout=10)
+        return predict(model, features, threshold)
+
+    def request() -> Any:
+        return app.test_client().post(
+            "/predict",
+            json={
+                "experiment_id": cfg.experiment_id,
+                "request_id": "inflight",
+                "assignment_unit_id": _find_unit_for_group(cfg, "B"),
+                "features": _valid_features(),
+            },
+        )
+
+    monkeypatch.setattr("src.ab_service.predict", paused_predict)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(request)
+        try:
+            assert started.wait(timeout=10)
+            new, _ = ABStore(settings.db_path).set_traffic_weights(cfg.experiment_id, 100, 0)
+        finally:
+            updated.set()
+        response = future.result(timeout=10)
+    assert response.status_code == 200
+    assert models == [bundle.model_b.pipeline, bundle.model_a.pipeline]
+    assert response.json["config_fingerprint"] == new.config.config_fingerprint
+    assert response.json["group"] == "A"
+    assert store.stats(cfg.experiment_id)["successful_predictions"] == 1
 
 
 def test_api_routes_predict_both_models_idempotency_and_no_reload(

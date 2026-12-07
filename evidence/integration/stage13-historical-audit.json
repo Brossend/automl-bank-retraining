@@ -1,0 +1,68 @@
+{
+  "audit_passed": true,
+  "decision_id": "ab-eval-stage9-50-50-decision-v1",
+  "experiment_id": "ab-eval-stage9-50-50",
+  "protocol_sha256": "3ccf83798d421a98167b9dba7d33b6a7e18493f52591b9f8c39c97a241e0baea",
+  "integrity": {
+    "experiment_id": "ab-eval-stage9-50-50",
+    "status": "closed",
+    "sample_size": 6785,
+    "unique_row_ids": 6785,
+    "prediction_coverage": 1.0,
+    "label_coverage": 1.0,
+    "unresolved_failures": 0,
+    "sqlite_predictions_verified": 6785,
+    "prediction_log_sha256": "413ad2b6114991e8bc6df06d60beccad1091757439d9e2bd3a9993ab8393ccb3",
+    "features_sha256": "d30592a5390742d781ad70ca34747836490b51869f829740a4057b954e784cc5",
+    "labels_sha256": "296db4c133cada0ae5bbffd92d8e725a1c22b6eeeec156c07bb3d144582c150d",
+    "all_checks_passed": true
+  },
+  "srm": {
+    "method": "two_sided_exact_binomial_test",
+    "unit": "feature_group_id",
+    "expected_probability_A": 0.5,
+    "observed_A_units": 3442,
+    "observed_B_units": 3340,
+    "total_units": 6782,
+    "srm_alpha": 0.001,
+    "p_value": 0.22003434773985484,
+    "srm_detected": false,
+    "row_level_diagnostic_binomial": {
+      "observed_A_rows": 3442,
+      "observed_B_rows": 3343,
+      "total_rows": 6785,
+      "p_value": 0.23414719632943246
+    }
+  },
+  "recomputed_verdict": "inconclusive",
+  "promote_allowed": false,
+  "registry_verified": true,
+  "trusted_protocol_verified": true,
+  "checks": {
+    "protocol_and_versions_verified": true,
+    "full_prediction_and_label_coverage": true,
+    "integrity_checks_passed": true,
+    "no_unexplained_srm": true,
+    "f1_gain_meets_min_threshold": true,
+    "permutation_p_value_significant": false,
+    "bootstrap_ci_low_positive": false,
+    "roc_auc_non_degradation": true
+  },
+  "summary_numbers": {
+    "f1_a": 0.4465832531280077,
+    "f1_b": 0.4719926538108356,
+    "delta_f1": 0.025409400682827932,
+    "roc_auc_a": 0.7675217124776784,
+    "roc_auc_b": 0.7918909603885799,
+    "delta_roc_auc": 0.024369247910901448,
+    "permutation_p_value": 0.3337666233376662,
+    "bootstrap_ci_low": -0.027818610889284407,
+    "bootstrap_ci_high": 0.07923279786124338,
+    "srm_p_value": 0.22003434773985484
+  },
+  "reasons": [
+    "Primary cluster permutation p-value (0.3337666233376662) is not < 0.05",
+    "95% cluster bootstrap CI lower bound (-0.027818610889284407) is not strictly > 0",
+    "Positive observed F1 difference is statistically inconclusive; this does not prove model equality"
+  ]
+}

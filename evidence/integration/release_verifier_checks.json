@@ -1,0 +1,10 @@
+{
+  "verdict": "promote",
+  "tamper_rejected": true,
+  "promoted_champion": "2",
+  "rolled_back_champion": "1",
+  "stages_restored": {
+    "2": "Staging",
+    "1": "Production"
+  }
+}

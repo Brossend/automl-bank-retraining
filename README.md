@@ -18,6 +18,8 @@ MLflow хранит эксперименты и версии, а Flask обсл�
 [Flask REST API для A/B-маршрутизации моделей](docs/stage-8-ab-router.md).
 [Независимый A/B-тест и решение о выпуске кандидата](docs/stage-9-ab-evaluation.md).
 [Контейнерное развёртывание, интеграционное тестирование и CI/CD](docs/stage-10-integration.md).
+[Динамическая маршрутизация, журнал признаков и финальный аудит](docs/stage-13-final-audit.md).
+[Агрегированные результаты экспериментов и скриншоты](evidence/README.md).
 
 ## Репозитории и удалённые проверки
 
@@ -87,6 +89,19 @@ bootstrap CI (`[-0.0278; +0.0792]`) не подтвердили статисти
 `Staging v2` (`@challenger`) сохранены без promotion.
 
 ## Flask A/B Router
+
+Веса демонстрационного эксперимента меняются без перезапуска Flask. Новые веса
+действуют на новые назначения. Существующие участники сохраняют группы, а
+конфигурация evaluation закреплена протоколом.
+
+```bash
+python -m src.manage_ab set-traffic --experiment-id demo-50-50 --weight-a 90 --weight-b 10
+python -m src.manage_ab traffic-history --experiment-id demo-50-50
+python -m src.manage_ab export-inputs --experiment-id demo-50-50 --output reports/ab/demo/inputs.jsonl
+```
+
+Локальный JSONL содержит признаки успешных запросов из SQLite. Для записей,
+созданных до внедрения журнала, признаки обозначены `null`.
 
 В WSL из корня проекта (при работающем MLflow на `http://127.0.0.1:5000`):
 

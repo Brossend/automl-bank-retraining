@@ -1,0 +1,10 @@
+{
+  "stage": {
+    "2": "Staging",
+    "1": "Production"
+  },
+  "alias": {
+    "challenger": "2",
+    "champion": "1"
+  }
+}

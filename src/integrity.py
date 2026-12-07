@@ -53,9 +53,12 @@ class DataManifest:
     counts: dict[str, dict[str, int]]
 
 
+def canonical_json(value: object) -> str:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+
 def fingerprint(value: object) -> str:
-    canonical = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
-    return sha256(canonical.encode("utf-8"))
+    return sha256(canonical_json(value).encode("utf-8"))
 
 
 def read_manifest(root: Path, *, source: DatasetSource = UCI_SOURCE) -> DataManifest:

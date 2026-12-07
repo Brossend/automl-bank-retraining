@@ -1,0 +1,17 @@
+{
+  "check_id": "chk-711b6705745c5ae9",
+  "schema_version": "1.0.0",
+  "dataset_fingerprint": "e9a65db7fbf2a6abc672cd8a870c8e8f4940ff0fa1c33a63df8f6b9810f490f2",
+  "reference_fingerprint": "6b8220a620c005a5d2e123395c58d87a1320da8efbec24e27b9dbd61b907efd1",
+  "current_window_fingerprint": "1ebe8984308293f8f886dfd2db014d915a10202b9b981976ca65ffb4d95e0423",
+  "scenario": "no_drift",
+  "reference_size": 4519,
+  "current_size": 3000,
+  "threshold": 0.2,
+  "max_psi": 0.008345543837576805,
+  "drifted_features": [],
+  "drifted_features_count": 0,
+  "retraining_required": false,
+  "status": "ok_no_drift",
+  "reason": "all_psi_at_or_below_threshold"
+}

@@ -271,7 +271,9 @@ class ArtifactReleaseVerifier:
         if exp_config.get("config_fingerprint") != expected_cfg.config_fingerprint:
             raise RegistryError("Experiment config fingerprint disagrees with protocol")
 
-        eval_store = self.store if self.store is not None else ABStore(protocol.db_path)
+        eval_store = (
+            self.store if self.store is not None else ABStore(protocol.db_path, read_only=True)
+        )
         authoritative_store = eval_store.db_path.resolve() == protocol.db_path
         if require_promote and not authoritative_store:
             raise RegistryError(

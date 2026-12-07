@@ -26,6 +26,7 @@ check_health
 # The container tests use temporary MLflow/SQLite and synthetic A/B fixtures.
 if docker compose exec -T flask-router /opt/venv/ml/bin/python -m pytest -q \
     tests/test_config_portability.py tests/test_ab_statistics.py tests/test_ab_release.py \
+    tests/test_ab_api.py tests/test_ab_store.py \
     --junitxml=/tmp/ci-smoke-junit.xml; then
     test_status=0
 else

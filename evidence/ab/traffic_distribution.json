@@ -1,0 +1,32 @@
+{
+  "total_rows": 6785,
+  "total_assignment_units": 6782,
+  "multi_row_assignment_units": 3,
+  "overlapping_assignment_units": 0,
+  "disjoint_assignment_units": true,
+  "rows": {
+    "A": 3442,
+    "B": 3343,
+    "share_A": 0.5072955047899779,
+    "share_B": 0.49270449521002213
+  },
+  "assignment_units": {
+    "A": 3442,
+    "B": 3340,
+    "share_A": 0.5075199056325568,
+    "share_B": 0.4924800943674432
+  },
+  "class_distribution": {
+    "A": {
+      "no": 3005,
+      "yes": 437,
+      "positive_rate": 0.12696106914584543
+    },
+    "B": {
+      "no": 2915,
+      "yes": 428,
+      "positive_rate": 0.12802871672150762
+    },
+    "diagnostic_class_balance_fisher_p_value": 0.9130477857377206
+  }
+}

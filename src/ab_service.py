@@ -8,14 +8,14 @@ import time
 from collections.abc import Mapping
 from typing import Any
 
-from src.ab_assignment import assign_group
-from src.ab_config import ABConfigError, ExperimentConfig, RouterSettings
+from src.ab_config import ABConfigError, RouterSettings
 from src.ab_models import ModelUnavailableError, RouterModelCache, TopologyChangedError
 from src.ab_store import (
     ABStore,
     ExperimentConflictError,
     ExperimentNotFoundError,
     RequestConflictError,
+    RoutingChangedError,
     StoreError,
 )
 from src.inference import predict
@@ -26,6 +26,7 @@ LOGGER = logging.getLogger(__name__)
 REQUEST_ID_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,119}")
 REQUIRED_FIELDS = frozenset({"experiment_id", "request_id", "assignment_unit_id", "features"})
 ALLOWED_FIELDS = REQUIRED_FIELDS | {"row_id"}
+MAX_ROUTING_ATTEMPTS = 8
 
 
 class RequestValidationError(ValueError):
@@ -166,43 +167,47 @@ class ABRouterService:
             exp_id, req_id, unit_id, row_id, features, input_fp = self._validate_request(
                 raw_payload
             )
-            stored = self.store.get_experiment(exp_id)
-            config: ExperimentConfig = stored.config
-            if stored.status != "active":
-                raise ExperimentConflictError(
-                    f"Experiment {exp_id!r} is {stored.status}, not active"
+            for _ in range(MAX_ROUTING_ATTEMPTS):
+                stored = self.store.get_experiment(exp_id)
+                config = stored.config
+                if stored.status != "active":
+                    raise ExperimentConflictError(
+                        f"Experiment {exp_id!r} is {stored.status}, not active"
+                    )
+                if config.experiment_type == "evaluation" and row_id is None:
+                    raise RequestValidationError("row_id is required for evaluation experiments")
+                existing = self.store.lookup_prediction(
+                    exp_id, req_id, unit_id, input_fp, row_id=row_id
                 )
-            if config.experiment_type == "evaluation" and row_id is None:
-                raise RequestValidationError("row_id is required for evaluation experiments")
-            existing = self.store.lookup_prediction(
-                exp_id, req_id, unit_id, input_fp, row_id=row_id
-            )
-            if existing is not None:
-                return existing.response_payload(), 200
+                if existing is not None:
+                    return existing.response_payload(), 200
 
-            bundle = self.cache.get_bundle(config)
-            started = time.perf_counter()
-            assignment = assign_group(config, unit_id)
-            selected = bundle.model_a if assignment.group == "A" else bundle.model_b
-            if not callable(getattr(selected.pipeline, "predict_proba", None)):
-                raise ModelUnavailableError(
-                    f"Cached model v{selected.version} has no predict_proba"
-                )
-            result = predict(selected.pipeline, features, assignment.threshold)
-            latency_ms = (time.perf_counter() - started) * 1000.0
-
-            saved, _ = self.store.save_prediction(
-                config=config,
-                request_id=req_id,
-                row_id=row_id,
-                assignment_unit_id=unit_id,
-                assignment=assignment,
-                input_fingerprint=input_fp,
-                prediction=int(result["prediction"]),
-                probability_yes=float(result["probability_yes"]),
-                latency_ms=latency_ms,
-            )
-            return saved.response_payload(), 200
+                bundle = self.cache.get_bundle(config)
+                started = time.perf_counter()
+                assignment = self.store.routing_assignment(config, unit_id)
+                selected = bundle.model_a if assignment.group == "A" else bundle.model_b
+                if not callable(getattr(selected.pipeline, "predict_proba", None)):
+                    raise ModelUnavailableError(
+                        f"Cached model v{selected.version} has no predict_proba"
+                    )
+                result = predict(selected.pipeline, features, assignment.threshold)
+                try:
+                    saved, _ = self.store.save_prediction(
+                        config=config,
+                        request_id=req_id,
+                        row_id=row_id,
+                        assignment_unit_id=unit_id,
+                        assignment=assignment,
+                        input_fingerprint=input_fp,
+                        prediction=int(result["prediction"]),
+                        probability_yes=float(result["probability_yes"]),
+                        latency_ms=(time.perf_counter() - started) * 1000.0,
+                        features=features,
+                    )
+                except RoutingChangedError:
+                    continue
+                return saved.response_payload(), 200
+            raise StoreError("Traffic weights changed too often to commit the prediction")
         except RequestValidationError as exc:
             self._safe_log_failure(
                 experiment_id=exp_id,

@@ -35,7 +35,7 @@ from src.ab_release import (
     run_offline_evaluation_analysis,
 )
 from src.ab_replay import ReplayError, run_http_replay
-from src.ab_store import ABStore, ExperimentConflictError, ExperimentNotFoundError
+from src.ab_store import ABStore, ExperimentConflictError, ExperimentNotFoundError, StoreError
 from src.download_data import write_atomic
 from src.prepare_data import json_bytes
 from src.registry import RegistryError
@@ -78,8 +78,47 @@ def _client(settings: RouterSettings) -> MlflowClient:
     return MlflowClient(tracking_uri=settings.tracking_uri, registry_uri=settings.tracking_uri)
 
 
+def audit_evaluation(args: argparse.Namespace, settings: RouterSettings) -> dict[str, Any]:
+    root = args.root.resolve()
+    protocol_path = args.protocol or (root / "config/ab_evaluation.json")
+    protocol = load_evaluation_protocol(root, protocol_path)
+    target_db = settings.db_path if args.db_path is not None else protocol.db_path
+    eval_store = ABStore(target_db, read_only=True)
+    evidence_dir = (
+        args.evidence_dir
+        if args.evidence_dir.is_absolute()
+        else (root / args.evidence_dir).resolve()
+    )
+    from src.ab_config import build_release_binding
+    from src.download_data import sha256
+
+    decision = json.loads((evidence_dir / "release_decision.json").read_bytes())
+    binding = build_release_binding(
+        protocol.to_experiment_config(),
+        experiment_data_sha256=protocol.ab_test_features_sha256,
+        experiment_config_sha256=sha256((evidence_dir / "experiment_config.json").read_bytes()),
+    )
+    client = _client(settings) if not args.offline_only else None
+    verifier = ArtifactReleaseVerifier(
+        evidence_dir=evidence_dir,
+        protocol_path=protocol_path,
+        root=root,
+        store=eval_store,
+        client=client,
+        recompute_stats=True,
+        expected_protocol_sha256=args.expected_protocol_sha256,
+    )
+    audit_report = verifier.audit(str(decision["decision_id"]), binding)
+    if args.output:
+        out_path = args.output if args.output.is_absolute() else (root / args.output).resolve()
+        write_atomic(out_path, json_bytes(audit_report))
+    return {"status": "audited", "audit": audit_report}
+
+
 def run_command(args: argparse.Namespace) -> dict[str, Any]:
     settings = _effective_settings(args)
+    if args.command == "audit-evaluation":
+        return audit_evaluation(args, settings)
     store = ABStore(settings.db_path)
 
     if args.command == "create-demo":
@@ -139,6 +178,23 @@ def run_command(args: argparse.Namespace) -> dict[str, Any]:
     if args.command == "show":
         valid_id = validate_experiment_id(args.experiment_id)
         return {"status": "ok", "experiment": store.get_experiment(valid_id).public_document()}
+
+    if args.command == "set-traffic":
+        valid_id = validate_experiment_id(args.experiment_id)
+        updated, reused = store.set_traffic_weights(valid_id, args.weight_a, args.weight_b)
+        return {
+            "status": "reused" if reused else "updated",
+            "experiment": updated.public_document(),
+        }
+
+    if args.command == "traffic-history":
+        valid_id = validate_experiment_id(args.experiment_id)
+        return {"status": "ok", "history": store.traffic_history(valid_id)}
+
+    if args.command == "export-inputs":
+        valid_id = validate_experiment_id(args.experiment_id)
+        path = (args.root / args.output).resolve()
+        return {"status": "exported", "summary": store.export_inputs(valid_id, path)}
 
     if args.command == "activate":
         valid_id = validate_experiment_id(args.experiment_id)
@@ -364,42 +420,6 @@ def run_command(args: argparse.Namespace) -> dict[str, Any]:
         write_atomic(evidence_dir / "tracking.json", json_bytes(tracking))
         return {"status": "completed", "registry_outcome": outcome, "tracking": tracking}
 
-    if args.command == "audit-evaluation":
-        root = args.root.resolve()
-        protocol_path = args.protocol or (root / "config/ab_evaluation.json")
-        protocol = load_evaluation_protocol(root, protocol_path)
-        target_db = settings.db_path if args.db_path is not None else protocol.db_path
-        eval_store = ABStore(target_db)
-        evidence_dir = (
-            args.evidence_dir
-            if args.evidence_dir.is_absolute()
-            else (root / args.evidence_dir).resolve()
-        )
-        from src.ab_config import build_release_binding
-        from src.download_data import sha256
-
-        decision = json.loads((evidence_dir / "release_decision.json").read_bytes())
-        binding = build_release_binding(
-            protocol.to_experiment_config(),
-            experiment_data_sha256=protocol.ab_test_features_sha256,
-            experiment_config_sha256=sha256((evidence_dir / "experiment_config.json").read_bytes()),
-        )
-        client = _client(settings) if not args.offline_only else None
-        verifier = ArtifactReleaseVerifier(
-            evidence_dir=evidence_dir,
-            protocol_path=protocol_path,
-            root=root,
-            store=eval_store,
-            client=client,
-            recompute_stats=True,
-            expected_protocol_sha256=args.expected_protocol_sha256,
-        )
-        audit_report = verifier.audit(str(decision["decision_id"]), binding)
-        if args.output:
-            out_path = args.output if args.output.is_absolute() else (root / args.output).resolve()
-            write_atomic(out_path, json_bytes(audit_report))
-        return {"status": "audited", "audit": audit_report}
-
     raise ValueError(f"Unsupported command: {args.command}")
 
 
@@ -438,6 +458,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     c_exp = sub.add_parser("export")
     c_exp.add_argument("--experiment-id", required=True)
     c_exp.add_argument("--output-dir", type=Path, required=True)
+
+    c_traffic = sub.add_parser("set-traffic")
+    c_traffic.add_argument("--experiment-id", required=True)
+    c_traffic.add_argument("--weight-a", type=int, required=True)
+    c_traffic.add_argument("--weight-b", type=int, required=True)
+
+    c_history = sub.add_parser("traffic-history")
+    c_history.add_argument("--experiment-id", required=True)
+
+    c_inputs = sub.add_parser("export-inputs")
+    c_inputs.add_argument("--experiment-id", required=True)
+    c_inputs.add_argument("--output", required=True, type=Path)
 
     c_draft = sub.add_parser("evaluation-draft")
     c_draft.add_argument("--output", type=Path, default=None)
@@ -517,6 +549,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         ModelUnavailableError,
         ExperimentConflictError,
         ExperimentNotFoundError,
+        StoreError,
         OSError,
         ValueError,
     ) as exc:

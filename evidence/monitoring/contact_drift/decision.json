@@ -1,0 +1,20 @@
+{
+  "check_id": "stage5-contact-drift",
+  "schema_version": "1.0.0",
+  "dataset_fingerprint": "e9a65db7fbf2a6abc672cd8a870c8e8f4940ff0fa1c33a63df8f6b9810f490f2",
+  "reference_fingerprint": "6b8220a620c005a5d2e123395c58d87a1320da8efbec24e27b9dbd61b907efd1",
+  "current_window_fingerprint": "e2f1dcd926ed0b291cb9d3a532acb5a4cfc72403f234ecd4822f29f406c82bab",
+  "scenario": "contact_drift",
+  "reference_size": 4519,
+  "current_size": 3000,
+  "threshold": 0.2,
+  "max_psi": 0.41613403125870485,
+  "drifted_features": [
+    "contact",
+    "month"
+  ],
+  "drifted_features_count": 2,
+  "retraining_required": true,
+  "status": "ok_drift",
+  "reason": "at_least_one_psi_above_threshold"
+}

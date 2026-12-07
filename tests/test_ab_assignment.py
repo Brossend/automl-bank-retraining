@@ -82,7 +82,8 @@ def test_router_settings_loads_repo_config() -> None:
 @pytest.mark.parametrize(
     "kwargs",
     [
-        {"weight_a": 0, "weight_b": 100},
+        {"weight_a": 0, "weight_b": 99},
+        {"weight_a": True, "weight_b": 99},
         {"weight_a": 60, "weight_b": 60},
         {"weight_a": -10, "weight_b": 110},
         {"experiment_type": "shadow"},

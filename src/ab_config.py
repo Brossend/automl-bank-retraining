@@ -150,6 +150,17 @@ def load_router_settings(root: Path, config_path: Path | None = None) -> RouterS
         raise ABConfigError(f"Invalid router configuration: {exc}") from exc
 
 
+def validate_traffic_weights(weight_a: int, weight_b: int) -> None:
+    if (
+        type(weight_a) is not int
+        or type(weight_b) is not int
+        or not 0 <= weight_a <= 100
+        or not 0 <= weight_b <= 100
+        or weight_a + weight_b != 100
+    ):
+        raise ABConfigError("Traffic weights must be integers from 0 to 100 summing to 100")
+
+
 def build_experiment_config(
     *,
     experiment_id: str,
@@ -184,14 +195,7 @@ def build_experiment_config(
         or str(production_version) == str(candidate_version)
     ):
         raise ABConfigError("Models A and B must have distinct numeric versions")
-    if (
-        type(traffic_weight_a) is not int
-        or type(traffic_weight_b) is not int
-        or traffic_weight_a <= 0
-        or traffic_weight_b <= 0
-        or traffic_weight_a + traffic_weight_b != 100
-    ):
-        raise ABConfigError("Traffic weights must be positive integers summing to 100")
+    validate_traffic_weights(traffic_weight_a, traffic_weight_b)
     if experiment_type == "evaluation" and (
         traffic_weight_a != 50 or traffic_weight_b != 50 or assignment_seed != 42
     ):

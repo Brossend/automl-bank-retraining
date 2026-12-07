@@ -1,0 +1,14 @@
+{
+  "method": "cluster_percentile_bootstrap",
+  "unit": "feature_group_id",
+  "n_bootstrap": 10000,
+  "valid_bootstrap": 10000,
+  "confidence_level": 0.95,
+  "seed": 42,
+  "f1_a_mean": 0.4459538261079164,
+  "f1_b_mean": 0.47155153738402367,
+  "delta_f1_mean": 0.025597711276107275,
+  "delta_f1_std": 0.027121330113975092,
+  "ci_low": -0.027818610889284407,
+  "ci_high": 0.07923279786124338
+}

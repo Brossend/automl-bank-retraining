@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import csv
 import io
+import json
 import sqlite3
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
@@ -14,10 +15,15 @@ from typing import Any
 
 import numpy as np
 
-from src.ab_assignment import GroupAssignment
-from src.ab_config import EXPERIMENT_STATUSES, ExperimentConfig
+from src.ab_assignment import GroupAssignment, assign_group
+from src.ab_config import (
+    EXPERIMENT_STATUSES,
+    ExperimentConfig,
+    build_experiment_config,
+    validate_traffic_weights,
+)
 from src.download_data import sha256, write_atomic
-from src.integrity import fingerprint
+from src.integrity import canonical_json, fingerprint
 from src.prepare_data import json_bytes
 from src.schema import FEATURE_COLUMNS
 
@@ -110,6 +116,20 @@ CREATE TABLE IF NOT EXISTS request_failures (
 
 CREATE INDEX IF NOT EXISTS idx_failures_exp_created
     ON request_failures (experiment_id, created_at_utc);
+
+CREATE TABLE IF NOT EXISTS traffic_config_history (
+    experiment_id TEXT NOT NULL REFERENCES experiments(experiment_id),
+    config_version INTEGER NOT NULL,
+    configuration_json TEXT NOT NULL,
+    effective_at_utc TEXT NOT NULL,
+    PRIMARY KEY (experiment_id, config_version)
+);
+
+CREATE TABLE IF NOT EXISTS prediction_inputs (
+    prediction_id INTEGER PRIMARY KEY REFERENCES predictions(id),
+    schema_version TEXT NOT NULL,
+    features_json TEXT NOT NULL
+);
 """
 
 CSV_COLUMNS = (
@@ -145,6 +165,10 @@ class ExperimentNotFoundError(LookupError):
 
 class ExperimentConflictError(ValueError):
     """Конфликт состояния или конфигурации эксперимента."""
+
+
+class RoutingChangedError(ExperimentConflictError):
+    """Конфигурация сменилась между выбором модели и сохранением прогноза."""
 
 
 class RequestConflictError(ValueError):
@@ -211,24 +235,32 @@ class ClosedExperimentSnapshot:
 
 
 class ABStore:
-    def __init__(self, db_path: Path) -> None:
+    def __init__(self, db_path: Path, *, read_only: bool = False) -> None:
         self.db_path = db_path
-        self.initialize()
+        self.read_only = read_only
+        if not read_only:
+            self.initialize()
 
     @contextmanager
     def _connect(self, *, immediate: bool = False) -> Iterator[sqlite3.Connection]:
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        if self.read_only and immediate:
+            raise StoreError("Cannot write to a read-only A/B store")
+        if not self.read_only:
+            self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        location = self.db_path.resolve().as_uri() + "?mode=ro" if self.read_only else self.db_path
         try:
             conn = sqlite3.connect(
-                str(self.db_path),
+                location,
                 timeout=10.0,
                 isolation_level="IMMEDIATE" if immediate else None,
+                uri=self.read_only,
             )
             conn.row_factory = sqlite3.Row
-            conn.execute("PRAGMA journal_mode=WAL")
             conn.execute("PRAGMA busy_timeout=5000")
             conn.execute("PRAGMA foreign_keys=ON")
-            conn.execute("PRAGMA synchronous=NORMAL")
+            if not self.read_only:
+                conn.execute("PRAGMA journal_mode=WAL")
+                conn.execute("PRAGMA synchronous=NORMAL")
         except sqlite3.Error as exc:
             raise StoreError(f"SQLite connection failed: {exc}") from exc
         try:
@@ -324,10 +356,16 @@ class ABStore:
             if existing_row is not None:
                 existing = self._row_to_experiment(existing_row)
                 if existing.config.config_fingerprint != config.config_fingerprint:
-                    raise ExperimentConflictError(
-                        f"Experiment {config.experiment_id!r} already exists with a different "
-                        "configuration"
-                    )
+                    initial = conn.execute(
+                        "SELECT configuration_json FROM traffic_config_history "
+                        "WHERE experiment_id = ? ORDER BY config_version LIMIT 1",
+                        (config.experiment_id,),
+                    ).fetchone()
+                    if initial is None or json.loads(initial[0]) != config.public_document():
+                        raise ExperimentConflictError(
+                            f"Experiment {config.experiment_id!r} already exists with a different "
+                            "configuration"
+                        )
                 return existing, True
             conn.execute(
                 """
@@ -399,6 +437,112 @@ class ABStore:
                     (status,),
                 ).fetchall()
             return [self._row_to_experiment(row) for row in rows]
+
+    def set_traffic_weights(
+        self, experiment_id: str, weight_a: int, weight_b: int
+    ) -> tuple[StoredExperiment, bool]:
+        validate_traffic_weights(weight_a, weight_b)
+        with self._connect(immediate=True) as conn:
+            row = conn.execute(
+                "SELECT * FROM experiments WHERE experiment_id = ?", (experiment_id,)
+            ).fetchone()
+            if row is None:
+                raise ExperimentNotFoundError(f"Unknown experiment: {experiment_id!r}")
+            stored = self._row_to_experiment(row)
+            current = stored.config
+            if current.experiment_type != "demonstration" or stored.status == "closed":
+                raise ExperimentConflictError("Traffic weights are immutable for this experiment")
+            if (weight_a, weight_b) == (current.traffic_weight_a, current.traffic_weight_b):
+                return stored, True
+            payload = current.canonical_payload()
+            payload.update(
+                traffic_weight_a=weight_a,
+                traffic_weight_b=weight_b,
+                config_version=current.config_version + 1,
+            )
+            updated = build_experiment_config(**payload)
+            conn.execute(
+                "INSERT OR IGNORE INTO traffic_config_history VALUES (?, ?, ?, ?)",
+                (
+                    experiment_id,
+                    current.config_version,
+                    canonical_json(current.public_document()),
+                    stored.created_at_utc,
+                ),
+            )
+            conn.execute(
+                "INSERT INTO traffic_config_history VALUES (?, ?, ?, ?)",
+                (
+                    experiment_id,
+                    updated.config_version,
+                    canonical_json(updated.public_document()),
+                    datetime.now(UTC).isoformat(),
+                ),
+            )
+            conn.execute(
+                "UPDATE experiments SET traffic_weight_a = ?, traffic_weight_b = ?, "
+                "config_version = ?, config_fingerprint = ? WHERE experiment_id = ?",
+                (
+                    weight_a,
+                    weight_b,
+                    updated.config_version,
+                    updated.config_fingerprint,
+                    experiment_id,
+                ),
+            )
+            return StoredExperiment(
+                updated,
+                stored.status,
+                stored.created_at_utc,
+                stored.activated_at_utc,
+                stored.closed_at_utc,
+            ), False
+
+    def traffic_history(self, experiment_id: str) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            conn.execute("BEGIN")
+            row = conn.execute(
+                "SELECT * FROM experiments WHERE experiment_id = ?", (experiment_id,)
+            ).fetchone()
+            if row is None:
+                raise ExperimentNotFoundError(f"Unknown experiment: {experiment_id!r}")
+            entries = conn.execute(
+                "SELECT configuration_json, effective_at_utc FROM traffic_config_history "
+                "WHERE experiment_id = ? ORDER BY config_version",
+                (experiment_id,),
+            ).fetchall()
+            if entries:
+                return [
+                    {
+                        "config": json.loads(entry["configuration_json"]),
+                        "effective_at_utc": entry["effective_at_utc"],
+                    }
+                    for entry in entries
+                ]
+            stored = self._row_to_experiment(row)
+            return [
+                {
+                    "config": stored.config.public_document(),
+                    "effective_at_utc": stored.created_at_utc,
+                }
+            ]
+
+    def routing_assignment(
+        self, config: ExperimentConfig, assignment_unit_id: str
+    ) -> GroupAssignment:
+        if config.experiment_type == "evaluation":
+            return assign_group(config, assignment_unit_id)
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT assigned_group FROM assignments WHERE experiment_id = ? "
+                "AND assignment_unit_id = ?",
+                (config.experiment_id, assignment_unit_id),
+            ).fetchone()
+        return assign_group(
+            config,
+            assignment_unit_id,
+            persisted_group=row["assigned_group"] if row else None,
+        )
 
     def set_status(self, experiment_id: str, target_status: str) -> tuple[StoredExperiment, bool]:
         if target_status not in ("active", "closed"):
@@ -492,8 +636,15 @@ class ABStore:
         prediction: int,
         probability_yes: float,
         latency_ms: float,
+        features: Mapping[str, object] | None = None,
     ) -> tuple[PredictionRecord, bool]:
         now = datetime.now(UTC).isoformat()
+        features_json = canonical_json(dict(features)) if features is not None else None
+        if features_json is not None and (
+            set(features or {}) != set(FEATURE_COLUMNS)
+            or sha256(features_json.encode("utf-8")) != input_fingerprint
+        ):
+            raise StoreError("Input features do not match the schema or fingerprint")
         with self._connect(immediate=True) as conn:
             exp_row = conn.execute(
                 "SELECT status, config_fingerprint FROM experiments WHERE experiment_id = ?",
@@ -505,9 +656,6 @@ class ABStore:
                 raise ExperimentConflictError(
                     f"Experiment {config.experiment_id!r} is {exp_row['status']}, not active"
                 )
-            if str(exp_row["config_fingerprint"]) != config.config_fingerprint:
-                raise ExperimentConflictError("Experiment configuration fingerprint changed")
-
             if config.experiment_type == "evaluation" and row_id is None:
                 raise ValueError("row_id is required for evaluation experiments")
 
@@ -528,6 +676,9 @@ class ABStore:
                     )
                 return record, True
 
+            if str(exp_row["config_fingerprint"]) != config.config_fingerprint:
+                raise RoutingChangedError("Experiment configuration fingerprint changed")
+
             if row_id is not None:
                 row_match = conn.execute(
                     "SELECT request_id FROM predictions WHERE experiment_id = ? AND row_id = ?",
@@ -539,34 +690,49 @@ class ABStore:
                         f"{row_match['request_id']!r}"
                     )
 
-            conn.execute(
-                """
-                INSERT OR IGNORE INTO assignments (
-                    experiment_id, assignment_unit_id, configuration_fingerprint,
-                    assignment_bucket, assigned_group, model_version, created_at_utc
-                ) VALUES (?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    config.experiment_id,
-                    assignment_unit_id,
-                    config.config_fingerprint,
-                    assignment.bucket,
-                    assignment.group,
-                    assignment.model_version,
-                    now,
-                ),
-            )
             assigned_row = conn.execute(
                 "SELECT * FROM assignments WHERE experiment_id = ? AND assignment_unit_id = ?",
                 (config.experiment_id, assignment_unit_id),
             ).fetchone()
-            assert assigned_row is not None
-            if (
-                str(assigned_row["assigned_group"]) != assignment.group
-                or str(assigned_row["configuration_fingerprint"]) != config.config_fingerprint
+            expected = assign_group(
+                config,
+                assignment_unit_id,
+                persisted_group=assigned_row["assigned_group"]
+                if assigned_row and config.experiment_type == "demonstration"
+                else None,
+            )
+            if assignment != expected or (
+                assigned_row is not None
+                and (
+                    assigned_row["assigned_group"] != expected.group
+                    or assigned_row["assignment_bucket"] != expected.bucket
+                    or assigned_row["model_version"] != expected.model_version
+                    or (
+                        config.experiment_type == "evaluation"
+                        and assigned_row["configuration_fingerprint"] != config.config_fingerprint
+                    )
+                )
             ):
                 raise ExperimentConflictError(
                     "Persisted unit assignment disagrees with active experiment configuration"
+                )
+            if assigned_row is None:
+                conn.execute(
+                    """
+                    INSERT INTO assignments (
+                        experiment_id, assignment_unit_id, configuration_fingerprint,
+                        assignment_bucket, assigned_group, model_version, created_at_utc
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        config.experiment_id,
+                        assignment_unit_id,
+                        config.config_fingerprint,
+                        assignment.bucket,
+                        assignment.group,
+                        assignment.model_version,
+                        now,
+                    ),
                 )
 
             conn.execute(
@@ -603,6 +769,11 @@ class ABStore:
                 (config.experiment_id, request_id),
             ).fetchone()
             assert saved is not None
+            if features_json is not None:
+                conn.execute(
+                    "INSERT INTO prediction_inputs VALUES (?, ?, ?)",
+                    (saved["id"], config.schema_version, features_json),
+                )
             return self._row_to_prediction(saved), False
 
     def log_failure(
@@ -622,7 +793,10 @@ class ABStore:
                 INSERT INTO request_failures (
                     experiment_id, request_id, assignment_unit_id,
                     error_code, http_status, message, created_at_utc
-                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                ) SELECT ?, ?, ?, ?, ?, ?, ? WHERE NOT EXISTS (
+                    SELECT 1 FROM experiments
+                    WHERE experiment_id = ? AND experiment_type = 'evaluation' AND status = 'closed'
+                )
                 """,
                 (
                     experiment_id,
@@ -632,6 +806,7 @@ class ABStore:
                     int(http_status),
                     message[:500],
                     now,
+                    experiment_id,
                 ),
             )
 
@@ -811,6 +986,61 @@ class ABStore:
             )
         return ClosedExperimentSnapshot(experiment, predictions, failed_requests)
 
+    @staticmethod
+    def _logged_features(row: sqlite3.Row) -> dict[str, object] | None:
+        raw = row["features_json"]
+        if raw is None:
+            return None
+        try:
+            features = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise StoreError("Malformed logged features") from exc
+        if (
+            not isinstance(features, dict)
+            or set(features) != set(FEATURE_COLUMNS)
+            or canonical_json(features) != raw
+            or sha256(raw.encode("utf-8")) != row["input_fingerprint"]
+        ):
+            raise StoreError("Logged features disagree with the input fingerprint or schema")
+        return dict(features)
+
+    def _input_rows(self, experiment_id: str) -> list[sqlite3.Row]:
+        self.get_experiment(experiment_id)
+        with self._connect() as conn:
+            return conn.execute(
+                "SELECT p.*, i.schema_version, i.features_json, "
+                "a.configuration_fingerprint AS assignment_configuration_fingerprint "
+                "FROM predictions p LEFT JOIN prediction_inputs i ON i.prediction_id = p.id "
+                "JOIN assignments a USING (experiment_id, assignment_unit_id) "
+                "WHERE p.experiment_id = ? ORDER BY p.row_id, p.id",
+                (experiment_id,),
+            ).fetchall()
+
+    def export_inputs(self, experiment_id: str, output_path: Path) -> dict[str, Any]:
+        """Экспорт записанных признаков без чтения датасета, включая пропуски старых строк."""
+        rows = self._input_rows(experiment_id)
+        output = io.StringIO()
+        missing = 0
+        for row in rows:
+            features = self._logged_features(row)
+            missing += features is None
+            record = {name: row[name] for name in CSV_COLUMNS}
+            record.update(
+                features=features,
+                schema_version=row["schema_version"],
+                assignment_configuration_fingerprint=row["assignment_configuration_fingerprint"],
+            )
+            output.write(canonical_json(record) + "\n")
+        payload = output.getvalue().encode("utf-8")
+        write_atomic(output_path, payload)
+        return {
+            "rows": len(rows),
+            "rows_with_features": len(rows) - missing,
+            "rows_without_features": missing,
+            "path": str(output_path),
+            "sha256": sha256(payload),
+        }
+
     def export_joined_inputs(
         self,
         experiment_id: str,
@@ -818,14 +1048,7 @@ class ABStore:
         output_path: Path,
     ) -> dict[str, Any]:
         """Экспорт объединённого локального журнала входов и предсказаний без метки y."""
-        self.get_experiment(experiment_id)
-        with self._connect() as conn:
-            rows = conn.execute(
-                "SELECT row_id, request_id, assignment_unit_id, assigned_group, "
-                "model_version, prediction, probability_yes, threshold, input_fingerprint "
-                "FROM predictions WHERE experiment_id = ? ORDER BY row_id, id",
-                (experiment_id,),
-            ).fetchall()
+        rows = self._input_rows(experiment_id)
 
         columns = (
             "row_id",
@@ -846,7 +1069,9 @@ class ABStore:
             row_id = row["row_id"]
             if row_id is None:
                 raise StoreError(f"Prediction {row['request_id']!r} has NULL row_id")
-            raw_features = features_by_row.get(str(row_id))
+            raw_features: Mapping[str, object] | None = self._logged_features(row)
+            if raw_features is None:
+                raw_features = features_by_row.get(str(row_id))
             if raw_features is None:
                 raise StoreError(f"Missing source features for row_id {row_id!r}")
             if set(raw_features.keys()) != set(FEATURE_COLUMNS):

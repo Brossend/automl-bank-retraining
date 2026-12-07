@@ -1,0 +1,17 @@
+{
+  "method": "two_sided_exact_binomial_test",
+  "unit": "feature_group_id",
+  "expected_probability_A": 0.5,
+  "observed_A_units": 3442,
+  "observed_B_units": 3340,
+  "total_units": 6782,
+  "srm_alpha": 0.001,
+  "p_value": 0.22003434773985484,
+  "srm_detected": false,
+  "row_level_diagnostic_binomial": {
+    "observed_A_rows": 3442,
+    "observed_B_rows": 3343,
+    "total_rows": 6785,
+    "p_value": 0.23414719632943246
+  }
+}

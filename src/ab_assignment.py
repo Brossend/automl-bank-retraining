@@ -29,10 +29,13 @@ def compute_bucket(experiment_id: str, assignment_seed: int, assignment_unit_id:
     return int.from_bytes(digest[:8], "big") % TOTAL_BUCKETS
 
 
-def assign_group(config: ExperimentConfig, assignment_unit_id: str) -> GroupAssignment:
+def assign_group(
+    config: ExperimentConfig, assignment_unit_id: str, *, persisted_group: str | None = None
+) -> GroupAssignment:
     bucket = compute_bucket(config.experiment_id, config.assignment_seed, assignment_unit_id)
     cutoff = config.traffic_weight_a * (TOTAL_BUCKETS // 100)
-    if bucket < cutoff:
+    group = persisted_group if persisted_group is not None else ("A" if bucket < cutoff else "B")
+    if group == "A":
         return GroupAssignment(
             group="A",
             bucket=bucket,

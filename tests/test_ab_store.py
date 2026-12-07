@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from typing import Any
 
 import pytest
 
 from src.ab_assignment import assign_group
-from src.ab_config import ExperimentConfig, build_experiment_config
+from src.ab_config import ABConfigError, ExperimentConfig, build_experiment_config
 from src.ab_store import (
     ABStore,
     ExperimentConflictError,
@@ -17,7 +19,7 @@ from src.ab_store import (
     RequestConflictError,
     StoreError,
 )
-from src.integrity import fingerprint
+from src.integrity import canonical_json, fingerprint
 from src.registry import MODEL_NAME
 from src.schema import FEATURE_COLUMNS
 
@@ -89,6 +91,112 @@ def test_store_schema_wal_and_experiment_lifecycle(tmp_path: Path) -> None:
         store.set_status(cfg.experiment_id, "active")
     with pytest.raises(ExperimentNotFoundError):
         store.get_experiment("missing-exp")
+
+
+@pytest.mark.parametrize(("a", "b"), [(40, 61), (101, -1), (True, 99), (49.5, 50.5)])
+def test_store_rejects_invalid_weights(tmp_path: Path, a: int, b: int) -> None:
+    store = ABStore(tmp_path / "routing.sqlite3")
+    demo = _make_config()
+    store.create_experiment(demo)
+    with pytest.raises(ABConfigError, match="summing to 100"):
+        store.set_traffic_weights(demo.experiment_id, a, b)
+    assert len(store.traffic_history(demo.experiment_id)) == 1
+
+
+def test_concurrent_updates_are_serialized_and_evaluation_is_immutable(tmp_path: Path) -> None:
+    store = ABStore(tmp_path / "routing.sqlite3")
+    demo = _make_config()
+    evaluation = build_experiment_config(
+        **{
+            **demo.canonical_payload(),
+            "experiment_type": "evaluation",
+            "experiment_id": "evaluation",
+        }
+    )
+    for config in (demo, evaluation):
+        store.create_experiment(config)
+        store.set_status(config.experiment_id, "active")
+
+    def change(weight_a: int) -> int:
+        updated, reused = store.set_traffic_weights(demo.experiment_id, weight_a, 100 - weight_a)
+        assert not reused
+        return updated.config.config_version
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        assert sorted(pool.map(change, [65, 70, 90, 0])) == [2, 3, 4, 5]
+    history = store.traffic_history(demo.experiment_id)
+    assert [row["config"]["config_version"] for row in history] == [1, 2, 3, 4, 5]
+    assert (
+        store.get_experiment(demo.experiment_id).config.public_document() == history[-1]["config"]
+    )
+    assert store.create_experiment(demo)[1]
+    for weights in [(50, 50), (90, 10)]:
+        with pytest.raises(ExperimentConflictError, match="immutable"):
+            store.set_traffic_weights(evaluation.experiment_id, *weights)
+    assert store.get_experiment(evaluation.experiment_id).config == evaluation
+    store.set_status(evaluation.experiment_id, "closed")
+    store.log_failure(
+        experiment_id=evaluation.experiment_id,
+        request_id="late",
+        assignment_unit_id=None,
+        error_code="experiment_inactive",
+        http_status=409,
+        message="late request",
+    )
+    assert store.closed_snapshot(evaluation.experiment_id).failed_requests == 0
+    store.set_status(demo.experiment_id, "closed")
+    with pytest.raises(ExperimentConflictError, match="immutable"):
+        store.set_traffic_weights(demo.experiment_id, 0, 100)
+
+
+def test_legacy_migration_preserves_unknown_inputs_and_new_json(tmp_path: Path) -> None:
+    database = tmp_path / "legacy.sqlite3"
+    store = ABStore(database)
+    cfg = _make_config()
+    store.create_experiment(cfg)
+    store.set_status(cfg.experiment_id, "active")
+    feature_path = Path(__file__).resolve().parents[1] / "config/baseline-example.json"
+    features = json.loads(feature_path.read_bytes())
+    kwargs: dict[str, Any] = dict(
+        config=cfg,
+        assignment_unit_id="unit",
+        assignment=assign_group(cfg, "unit"),
+        input_fingerprint=fingerprint(features),
+        prediction=1,
+        probability_yes=0.75,
+        latency_ms=3.0,
+    )
+    old, _ = store.save_prediction(**kwargs, request_id="old", row_id="old-row")
+    with sqlite3.connect(database) as conn:
+        conn.execute("DROP TABLE prediction_inputs")
+        conn.execute("DROP TABLE traffic_config_history")
+
+    assert ABStore(database, read_only=True).get_experiment(cfg.experiment_id).config == cfg
+    with sqlite3.connect(database) as conn:
+        assert not conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE name = 'prediction_inputs'"
+        ).fetchone()
+    migrated = ABStore(database)
+    assert migrated.save_prediction(
+        **kwargs, request_id="old", row_id="old-row", features=features
+    ) == (old, True)
+    migrated.save_prediction(**kwargs, request_id="new", row_id="new-row", features=features)
+    with sqlite3.connect(database) as conn:
+        assert conn.execute("SELECT features_json FROM prediction_inputs").fetchall() == [
+            (canonical_json(features),),
+        ]
+
+    out = tmp_path / "inputs.jsonl"
+    result = migrated.export_inputs(cfg.experiment_id, out)
+    rows = {row["request_id"]: row for row in map(json.loads, out.read_text().splitlines())}
+    assert result["rows_with_features"] == result["rows_without_features"] == 1
+    assert rows["old"]["features"] is None and rows["old"]["schema_version"] is None
+    assert (
+        rows["new"]["features"] == features and rows["new"]["schema_version"] == cfg.schema_version
+    )
+    joined = tmp_path / "input_log.csv"
+    migrated.export_joined_inputs(cfg.experiment_id, {"old-row": features}, joined)
+    assert len(joined.read_text().splitlines()) == 3
 
 
 def test_store_idempotency_conflicts_and_unit_stability(tmp_path: Path) -> None:

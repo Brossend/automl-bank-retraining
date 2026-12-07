@@ -1,0 +1,36 @@
+{
+  "startup_seconds": 73.9,
+  "mlflow": {
+    "status": 200,
+    "body": {
+      "raw": "OK"
+    }
+  },
+  "flask": {
+    "status": 200,
+    "body": {
+      "service": "ab-router",
+      "status": "ok"
+    }
+  },
+  "airflow": {
+    "status": 200,
+    "body": {
+      "dag_processor": {
+        "latest_dag_processor_heartbeat": null,
+        "status": null
+      },
+      "metadatabase": {
+        "status": "healthy"
+      },
+      "scheduler": {
+        "latest_scheduler_heartbeat": "2026-12-07T06:27:48.530799+00:00",
+        "status": "healthy"
+      },
+      "triggerer": {
+        "latest_triggerer_heartbeat": null,
+        "status": null
+      }
+    }
+  }
+}

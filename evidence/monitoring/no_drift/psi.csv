@@ -1,0 +1,16 @@
+feature,kind,psi,severity,exceeds_threshold
+age,numeric,0.008345543837576805,small,False
+job,categorical,0.00646517663286562,small,False
+marital,categorical,6.222397433056225e-05,small,False
+education,categorical,0.0004961016790765044,small,False
+default,categorical,0.00025391556640364063,small,False
+balance,numeric,0.006413071606456605,small,False
+housing,categorical,0.0010362854689285037,small,False
+loan,categorical,1.0530585622751163e-05,small,False
+contact,categorical,4.2664050469991967e-07,small,False
+day,numeric,0.0006620708822804831,small,False
+month,categorical,0.0017265237126199346,small,False
+campaign,numeric,0.0009310267785565918,small,False
+pdays,numeric,0.0042747087615016156,small,False
+previous,numeric,0.0005462461577060379,small,False
+poutcome,categorical,0.0024741025108178266,small,False
