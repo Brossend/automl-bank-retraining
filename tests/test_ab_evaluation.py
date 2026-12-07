@@ -23,6 +23,7 @@ from src.ab_evaluation import (
     verify_closed_journal_and_join,
     verify_experiment_against_protocol,
 )
+from src.ab_release import HISTORICAL_PROTOCOL_SHA256
 from src.ab_replay import _validate_predict_response
 from src.ab_store import ABStore, PredictionRecord
 from src.config import SCHEMA_VERSION
@@ -203,15 +204,18 @@ def test_repo_protocol_loads_and_matches_manifest_without_opening_holdout() -> N
     assert protocol.bootstrap_repetitions == 10_000
     assert protocol.permutation_repetitions == 10_000
 
-    manifest = json.loads((root / "data/processed/bank-marketing/split_manifest.json").read_bytes())
-    assert (
-        protocol.ab_test_features_sha256
-        == manifest["files"]["data/holdout/bank-marketing/ab_test_features.csv"]["sha256"]
-    )
-    assert (
-        protocol.ab_test_labels_sha256
-        == manifest["files"]["data/holdout/bank-marketing/ab_test_labels.csv"]["sha256"]
-    )
+    assert protocol.file_sha256 == HISTORICAL_PROTOCOL_SHA256
+    manifest_path = root / "data/processed/bank-marketing/split_manifest.json"
+    if manifest_path.is_file():
+        files = json.loads(manifest_path.read_bytes())["files"]
+        assert (
+            protocol.ab_test_features_sha256
+            == files["data/holdout/bank-marketing/ab_test_features.csv"]["sha256"]
+        )
+        assert (
+            protocol.ab_test_labels_sha256
+            == files["data/holdout/bank-marketing/ab_test_labels.csv"]["sha256"]
+        )
 
 
 def test_protocol_rejects_modified_parameters(tmp_path: Path) -> None:

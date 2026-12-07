@@ -19,6 +19,24 @@ MLflow хранит эксперименты и версии, а Flask обсл�
 [Независимый A/B-тест и решение о выпуске кандидата](docs/stage-9-ab-evaluation.md).
 [Контейнерное развёртывание, интеграционное тестирование и CI/CD](docs/stage-10-integration.md).
 
+## Репозитории и удалённые проверки
+
+Основной репозиторий проекта находится на [GitHub](https://github.com/Brossend/automl-bank-retraining)
+и подключён как `origin`. Ветка `main` зеркально публикуется в
+[GitLab](https://gitlab.com/Brossend2335/automl-bank-retraining) через remote `gitlab`.
+Удалённые проверки выполняет GitLab CI/CD с конфигурацией `.gitlab-ci.yml`.
+GitHub Actions ограничен на уровне аккаунта владельца, его workflow сохранён.
+
+```bash
+git push origin main
+git push gitlab main
+git rev-parse HEAD
+git ls-remote origin refs/heads/main
+git ls-remote gitlab refs/heads/main
+```
+
+[Пайплайны GitLab для `main`](https://gitlab.com/Brossend2335/automl-bank-retraining/-/pipelines?ref=main).
+
 ## Контейнерное развёртывание (Docker Compose, Этап 10)
 
 Быстрый запуск полного стека (`mlflow`, `airflow-init`, `airflow-webserver`, `airflow-scheduler`,

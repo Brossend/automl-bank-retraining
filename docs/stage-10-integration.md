@@ -56,9 +56,31 @@ AutoML-переобучение в PyCaret, MLflow Model Registry, Apache Airflo
 
 Отчёты сохраняются локально в `reports/integration/` (`docker_build.json`, `compose_config_sanitized.yaml`, `service_versions.json`, `healthchecks.json`, `smoke_scenarios.json`, `resource_usage.json`, `release_verifier_checks.json`). Потребление RAM в простое: `mlflow` — `278.9 MiB`, `flask-router` — `262.6 MiB`, `airflow-webserver` — `304.1 MiB`, `airflow-scheduler` — `303.7 MiB`.
 
-## 6. CI/CD в GitHub Actions
+## 6. Удалённые проверки в GitLab CI/CD
 
-Конфигурация [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) запускается на `push` и `pull_request` в `main` и включает 5 заданий: `quality`, `ml-tests`, `airflow-tests`, `docker-build` и `integration-smoke`. Локальные базы, holdout CSV, модели и секреты исключены из образа (`.dockerignore`) и из репозитория (`.gitignore`).
+GitHub остаётся основным репозиторием и remote `origin`. GitLab получает ту же ветку
+`main` с полной историей через remote `gitlab` и выполняет удалённые проверки по
+[`.gitlab-ci.yml`](../.gitlab-ci.yml). После публикации SHA сверяется на обеих площадках.
+GitHub Actions ограничен на уровне аккаунта владельца, а
+[`.github/workflows/ci.yml`](../.github/workflows/ci.yml) сохранён для восстановления доступа.
+
+| Задание | Проверки |
+| --- | --- |
+| `quality` | Ruff lint и format, mypy, синтаксис каждого shell-скрипта, тесты переносимости |
+| `ml-tests` | Полный набор ML/A/B-тестов с зафиксированными зависимостями и проверкой их совместимости |
+| `airflow-tests` | Полный набор тестов DAG и оркестрации в отдельном окружении Airflow |
+| `docker-build` | Проверка Compose, сборка образа и проверка изоляции двух Python-окружений |
+| `integration-smoke` | Контейнерные тесты и проверка после пересоздания стека с сохранёнными томами |
+
+В заданиях закреплены Python 3.11.18 и uv 0.6.14. Контейнерные задания используют GitLab-hosted
+Linux Runner с Docker-in-Docker в отдельной сети задания. Smoke сохраняет и перечитывает объект
+MLflow с артефактом, переменную Airflow и запись Flask SQLite. В CI используются синтетические
+фикстуры. Тест протокола в чистом checkout сверяет его с закреплённым SHA-256 без исторического
+holdout и при наличии локального манифеста дополнительно сверяет его хеши. JUnit и диагностические
+логи хранятся как artifacts 14 дней. Локальные базы, данные, модели и секреты исключены из образа
+и из Git.
+
+[Пайплайны GitLab для `main`](https://gitlab.com/Brossend2335/automl-bank-retraining/-/pipelines?ref=main).
 
 ## 7. Индекс визуальных доказательств (Этапы 1–10)
 
@@ -90,7 +112,6 @@ AutoML-переобучение в PyCaret, MLflow Model Registry, Apache Airflo
   сверила 6 785 прогнозов. Итог `inconclusive`, `promote_allowed=false`,
   permutation p-value `0.3337666233376662`, 95% CI `[-0.027818610889284407; 0.07923279786124338]`.
   Исторический протокол, база и файлы доказательств сохранили контрольные суммы.
-- GitHub API показывает активный workflow `CI` и разрешённые Actions на уровне репозитория.
+- До переноса удалённых проверок GitHub API показывал активный workflow `CI` и разрешённые Actions на уровне репозитория.
   При ручном запуске от имени владельца API вернул HTTP 422
-  `Actions has been disabled for this user.` Удалённая проверка остаётся непроведённой
-  до восстановления доступа к Actions у владельца.
+  `Actions has been disabled for this user.` Удалённые проверки перенесены в GitLab CI/CD.

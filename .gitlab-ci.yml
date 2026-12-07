@@ -1,0 +1,170 @@
+workflow:
+  rules:
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+
+stages:
+  - checks
+  - build
+  - integration
+
+variables:
+  UV_VERSION: "0.6.14"
+  UV_CACHE_DIR: "$CI_PROJECT_DIR/.runtime/ci/uv"
+  PIP_DISABLE_PIP_VERSION_CHECK: "1"
+  OPENBLAS_NUM_THREADS: "1"
+  OMP_NUM_THREADS: "1"
+  MKL_NUM_THREADS: "1"
+  MPLBACKEND: Agg
+  MLFLOW_ENABLE_ARTIFACTS_PROGRESS_BAR: "false"
+
+.python:
+  stage: checks
+  image: python:3.11.18-slim-bookworm
+  timeout: 20m
+  before_script:
+    - &python_setup |
+      mkdir -p reports/ci
+      apt-get update -qq && apt-get install -y --no-install-recommends git libgomp1
+      python -m pip install "uv==$UV_VERSION"
+      python -c 'import platform; assert platform.python_version() == "3.11.18"'
+  artifacts:
+    when: always
+    expire_in: 14 days
+    paths:
+      - reports/ci/
+    reports:
+      junit: reports/ci/junit.xml
+
+.ml:
+  extends: .python
+  cache:
+    key:
+      prefix: "ml-python-3.11.18-uv-0.6.14"
+      files:
+        - config/requirements-ml.lock.txt
+    paths:
+      - .runtime/ci/uv/
+  before_script:
+    - *python_setup
+    - uv venv .venv-ml --python /usr/local/bin/python
+    - uv pip install --python .venv-ml/bin/python --require-hashes -r config/requirements-ml.lock.txt
+    - uv pip check --python .venv-ml/bin/python
+
+quality:
+  extends: .ml
+  script:
+    - |
+      for file in scripts/*.sh docker/*.sh; do
+        bash -n "$file"
+      done
+    - .venv-ml/bin/python -m ruff check .
+    - .venv-ml/bin/python -m ruff format --check .
+    - .venv-ml/bin/python -m mypy
+    - .venv-ml/bin/python -m pytest -q tests/test_config_portability.py --junitxml=reports/ci/junit.xml
+
+ml-tests:
+  extends: .ml
+  script:
+    - >-
+      .venv-ml/bin/python -m pytest -q
+      --ignore=tests/test_airflow_dag.py --ignore=tests/test_airflow_integration.py
+      --junitxml=reports/ci/junit.xml
+
+airflow-tests:
+  extends: .python
+  cache:
+    key:
+      prefix: "airflow-python-3.11.18-uv-0.6.14"
+      files:
+        - config/requirements-airflow.txt
+        - config/airflow-constraints-3.11.txt
+    paths:
+      - .runtime/ci/uv/
+  script:
+    - uv venv .venv-airflow --python /usr/local/bin/python
+    - >-
+      uv pip install --python .venv-airflow/bin/python
+      -c config/airflow-constraints-3.11.txt -r config/requirements-airflow.txt pytest==8.4.2
+    - uv pip check --python .venv-airflow/bin/python
+    - >-
+      .venv-airflow/bin/python -m pytest -q
+      tests/test_airflow_dag.py tests/test_airflow_integration.py
+      --junitxml=reports/ci/junit.xml
+
+.docker:
+  image: docker:27.5.1-cli
+  tags:
+    - saas-linux-medium-amd64
+  services:
+    - name: docker:27.5.1-dind
+      alias: docker
+      variables:
+        HEALTHCHECK_TCP_PORT: "2375"
+  variables:
+    DOCKER_HOST: tcp://docker:2375
+    DOCKER_TLS_CERTDIR: ""
+    FF_NETWORK_PER_BUILD: "true"
+    GIT_SHA: "$CI_COMMIT_SHA"
+    PROJECT_IMAGE: "automl-bank-retraining:ci-$CI_COMMIT_SHA"
+  timeout: 30m
+  before_script:
+    - mkdir -p reports/ci
+    - docker version
+    - docker compose version
+    - docker compose config --quiet
+    - |
+      set -o pipefail
+      docker build --progress=plain --build-arg "GIT_SHA=$CI_COMMIT_SHA" \
+        --tag "$PROJECT_IMAGE" . 2>&1 | tee reports/ci/docker-build.log
+  artifacts:
+    when: always
+    expire_in: 14 days
+    paths:
+      - reports/ci/
+
+docker-build:
+  extends: .docker
+  stage: build
+  needs: []
+  script:
+    - |
+      set -o pipefail
+      (
+        set -e
+        docker run --rm "$PROJECT_IMAGE" /opt/venv/ml/bin/python -c \
+          'import platform, sys, mlflow, pycaret, flask; from importlib.util import find_spec; assert platform.python_version() == "3.11.18" and sys.prefix == "/opt/venv/ml" and find_spec("airflow") is None; print("ML_OK")' &&
+        docker run --rm "$PROJECT_IMAGE" /opt/venv/airflow/bin/python -c \
+          'import platform, sys, airflow; from importlib.util import find_spec; assert platform.python_version() == "3.11.18" and sys.prefix == "/opt/venv/airflow" and find_spec("mlflow") is None; print("AIRFLOW_OK")'
+      ) 2>&1 | tee reports/ci/environment-isolation.log
+
+integration-smoke:
+  extends: .docker
+  stage: integration
+  needs:
+    - job: quality
+      artifacts: false
+    - job: ml-tests
+      artifacts: false
+    - job: airflow-tests
+      artifacts: false
+    - job: docker-build
+      artifacts: false
+  variables:
+    COMPOSE_PROJECT_NAME: "ci-$CI_PIPELINE_ID-$CI_JOB_ID"
+    MLFLOW_PORT: "15000"
+    FLASK_PORT: "18000"
+    AIRFLOW_PORT: "18080"
+  script:
+    - apk add --no-cache bash
+    - |
+      set -o pipefail
+      bash scripts/ci-compose-smoke.sh 2>&1 | tee reports/ci/smoke.log
+  after_script:
+    - mkdir -p reports/ci
+    - docker compose ps --all > reports/ci/compose-ps.log 2>&1
+    - docker compose logs --no-color --timestamps > reports/ci/compose-services.log 2>&1
+    - docker compose down --volumes --remove-orphans > reports/ci/compose-cleanup.log 2>&1
+  artifacts:
+    reports:
+      junit: reports/ci/junit.xml
